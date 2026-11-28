@@ -328,7 +328,7 @@ jobs:
       - name: Upload Full 8 MB Matter release assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" full-flash-variants/*_8MB_*.bin
+        run: gh release upload "$GITHUB_REF_NAME" full-flash-variants/*_8MB_firmware-factory.bin
 
   build_esp32_firmware_light:
     runs-on: ubuntu-26.04
