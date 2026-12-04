@@ -676,7 +676,7 @@ void NetManager::swapTopicSubscribe() {
 void NetManager::listenOnHttpGet() {
   server.on(F("/"), []() {
     stopUDP();
-    server.send(200, F("text/html"), settingsPage);
+    server.send_P(200, PSTR("text/html"), settingsPage, sizeof(settingsPage) - 1);
     startUDP();
   });
   server.on(F("/prefs"), [this]() {
@@ -769,7 +769,7 @@ void NetManager::listenOnHttpGet() {
   });
   server.on(F("/setldr"), []() {
     stopUDP();
-    server.send(200, F("text/html"), setLdrPage);
+    server.send_P(200, PSTR("text/html"), setLdrPage, sizeof(setLdrPage) - 1);
     startUDP();
   });
   server.on(F("/setAutoSave"), []() {
@@ -827,13 +827,13 @@ void NetManager::listenOnHttpGet() {
 void NetManager::manageAPSetting(bool isSettingRoot) {
   if (isSettingRoot) {
     server.on(F("/"), []() {
-      server.send(200, F("text/html"), setSettingsPageOffline);
+      server.send_P(200, PSTR("text/html"), setSettingsPageOffline, sizeof(setSettingsPageOffline) - 1);
     });
   }
   else {
     server.on(F("/setsettings"), []() {
       stopUDP();
-      server.send(200, F("text/html"), setSettingsPage);
+      server.send_P(200, PSTR("text/html"), setSettingsPage, sizeof(setSettingsPage) - 1);
       startUDP();
     });
   }
