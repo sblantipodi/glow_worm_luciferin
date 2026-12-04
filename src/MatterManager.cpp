@@ -26,6 +26,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <app/server/Server.h>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <mdns.h>
 #include <platform/PlatformManager.h>
@@ -307,7 +308,8 @@ bool startMatter() {
     return true;
   });
   Matter.begin();
-  return Matter.isStackStarted();
+  const bool started = Matter.isStackStarted();
+  return started;
 }
 
 void publishLight(const LightState &state) {

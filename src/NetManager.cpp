@@ -27,6 +27,62 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #endif
+#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+#include <algorithm>
+#include <lwip/sockets.h>
+
+bool LuciferinUDP::begin(uint16_t port) {
+  stop();
+  fd = lwip_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) return false;
+
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_port = htons(port);
+  local.sin_addr.s_addr = htonl(INADDR_ANY);
+  const int enabled = 1;
+  lwip_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enabled, sizeof(enabled));
+  if (lwip_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) < 0 ||
+      lwip_bind(fd, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) < 0) {
+    stop();
+    return false;
+  }
+  return true;
+}
+
+void LuciferinUDP::stop() {
+  if (fd >= 0) {
+    lwip_close(fd);
+    fd = -1;
+  }
+}
+
+int LuciferinUDP::readPacket(char *buffer, size_t capacity) {
+  if (fd < 0) return -1;
+  sockaddr_in source{};
+  socklen_t size = sizeof(source);
+  const int count = lwip_recvfrom(fd, buffer, capacity, MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&source), &size);
+  if (count < 0) return -1;
+  sender = IPAddress(source.sin_addr.s_addr);
+  return std::min(count, static_cast<int>(capacity));
+}
+
+void LuciferinUDP::sendText(IPAddress destination, uint16_t port, const char *text) {
+  if (fd < 0) return;
+  sockaddr_in remote{};
+  remote.sin_family = AF_INET;
+  remote.sin_port = htons(port);
+  remote.sin_addr.s_addr = static_cast<uint32_t>(destination);
+  // Preserve NetworkUDP's datagram boundaries for long status messages.
+  size_t remaining = strlen(text);
+  do {
+    const size_t len = std::min(remaining, size_t{1460});
+    if (lwip_sendto(fd, text, len, MSG_DONTWAIT, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) < 0) return;
+    text += len;
+    remaining -= len;
+  } while (remaining);
+}
+#endif
 
 static constexpr const char *PING = "PING";
 static constexpr const char *DN = "DN";
@@ -116,8 +172,8 @@ void NetManager::getUDPStream() {
 
     // Drain the UDP queue before showing LEDs. If the sender is faster than ledShow(),
     // older frames can pile up here; consuming them first lets us keep the latest frame.
-    while (UDP.parsePacket() > 0) {
-      int len = UDP.read(packet, UDP_MAX_BUFFER_SIZE - 1);
+    int len;
+    while ((len = UDP.readPacket(packet, sizeof(packet) - 1)) >= 0) {
       //Serial.printf("UDP packet size: %d - > Free heap: %d, Max block: %d\n", len, ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
       if (effect == Effect::GlowWormWifi && len > 20) {
         packet[len] = '\0';
@@ -141,30 +197,16 @@ void NetManager::getUDPStream() {
       udpFrameReady = false;
     }
     // If packet received...
-    uint16_t packetSizeBroadcast = broadcastUDP.parsePacket();
-    int lenBroadcast = packetSizeBroadcast > 0 ? broadcastUDP.read(packetBroadcast, UDP_BR_MAX_BUFFER_SIZE - 1) : 0;
+    int lenBroadcast = broadcastUDP.readPacket(packet, UDP_BR_MAX_BUFFER_SIZE - 1);
     if (lenBroadcast < 0) {
       lenBroadcast = 0;
     }
-    packetBroadcast[lenBroadcast] = '\0';
-    char* dn;
-    char* dnStatic;
-    dn = strstr(packetBroadcast, DN);
-    dnStatic = strstr(packetBroadcast, DNStatic);
+    packet[lenBroadcast] = '\0';
+    const char *dn = strstr(packet, DN);
+    const char *dnStatic = strstr(packet, DNStatic);
     if (dn || dnStatic) {
-      // Extract the device name after the prefix, bounds-checked and NUL terminated
       const char *prefix = dnStatic ? DNStatic : DN;
-      size_t off = strlen(prefix);
-      if (off < (size_t)lenBroadcast) {
-        size_t dnLen = (size_t)lenBroadcast - off;
-        if (dnLen >= sizeof(dname)) {
-          dnLen = sizeof(dname) - 1;
-        }
-        memcpy(dname, packetBroadcast + off, dnLen);
-        dname[dnLen] = '\0';
-      } else {
-        dname[0] = '\0';
-      }
+      const char *dname = packet + strlen(prefix);
       if (!remoteIpForUdp.toString().equals(broadcastUDP.remoteIP().toString())
         && ((strcmp(dname, deviceName.c_str()) == 0) || (strcmp(dname, microcontrollerIP.c_str()) == 0))) {
         remoteIpForUdp = broadcastUDP.remoteIP();
@@ -180,21 +222,8 @@ void NetManager::getUDPStream() {
       if (netManager.remoteIpForUdpBroadcast.toString().equals(F("0.0.0.0")) || netManager.remoteIpForUdpBroadcast.
         toString().equals(remoteIpForUdp.toString())) {
 #endif
-        char* p;
-        p = strstr(packetBroadcast, PING);
-        if (p) {
-          // Extract the IP after the PING prefix, bounds-checked and NUL terminated
-          size_t off = strlen(PING);
-          if (off < (size_t)lenBroadcast) {
-            size_t ipLen = (size_t)lenBroadcast - off;
-            if (ipLen >= sizeof(broadCastAddress)) {
-              ipLen = sizeof(broadCastAddress) - 1;
-            }
-            memcpy(broadCastAddress, packetBroadcast + off, ipLen);
-            broadCastAddress[ipLen] = '\0';
-          } else {
-            broadCastAddress[0] = '\0';
-          }
+        if (strstr(packet, PING)) {
+          const char *broadCastAddress = packet + strlen(PING);
           if (!remoteIpForUdpBroadcast.toString().equals(broadCastAddress)) {
             remoteIpForUdpBroadcast.fromString(broadCastAddress);
             Serial.println(F("-> Setting Broadcast IP to use <-"));
@@ -384,7 +413,7 @@ void NetManager::fromUDPStreamToStrip(char (&payload)[UDP_MAX_BUFFER_SIZE]) {
     ledManager.initLeds();
   }
 
-  // Calculate offset for this chunk (RLE helpers shared with the serial path)
+  // Calculate offset for this chunk
   uint16_t colorIndex = UDP_CHUNK_SIZE * chunkNum;
   if (colorIndex >= numLedFromLuciferin) return;
 
@@ -699,8 +728,10 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
       startUDP();
     });
   }
-  server.on(F("/getsettings"), [this]() {
+  server.on(F("/getsettings"), []() {
     stopUDP();
+    String prefsData;
+    prefsData.reserve(200);
     prefsData = F("{\"deviceName\":\"");
     prefsData += deviceName;
     prefsData += F("\",\"dhcp\":\"");
@@ -815,15 +846,13 @@ void NetManager::setLeds(JsonDocument &command) {
 #elif defined(ARDUINO_ARCH_ESP32)
     if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
 #endif
-      netManager.broadcastUDP.beginPacket(netManager.remoteIpForUdp, UDP_BROADCAST_PORT);
       if (requestedEffect == F("GlowWorm") || requestedEffect == F("GlowWormWifi")) {
-        netManager.broadcastUDP.print(ffeffect.c_str());
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, ffeffect.c_str());
       }
       else {
-        netManager.broadcastUDP.print(netManager.STOP_FF);
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, F("{\"state\":\"ON\",\"startStopInstances\":\"STOP\"}"));
         framerate = framerateCounter = 0;
       }
-      netManager.broadcastUDP.endPacket();
     }
   }
 }
@@ -1343,9 +1372,7 @@ void NetManager::sendStatus() {
 #elif defined(ARDUINO_ARCH_ESP32)
       if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
 #endif
-        netManager.broadcastUDP.beginPacket(netManager.remoteIpForUdp, UDP_BROADCAST_PORT);
-        netManager.broadcastUDP.print(jsonStatus);
-        netManager.broadcastUDP.endPacket();
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, jsonStatus);
       }
     }
   }
@@ -1413,9 +1440,7 @@ void NetManager::sendStatus() {
         destination = localDiscoveryBroadcast();
       }
       if (destination.toString() != F("0.0.0.0")) {
-        netManager.broadcastUDP.beginPacket(destination, UDP_BROADCAST_PORT);
-        netManager.broadcastUDP.print(payload);
-        netManager.broadcastUDP.endPacket();
+        netManager.broadcastUDP.sendText(destination, UDP_BROADCAST_PORT, payload);
       }
     }
   }
@@ -1496,9 +1521,7 @@ bool NetManager::processUpdate() {
 #elif defined(ARDUINO_ARCH_ESP32)
             if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
 #endif
-              netManager.broadcastUDP.beginPacket(netManager.remoteIpForUdp, UDP_BROADCAST_PORT);
-              netManager.broadcastUDP.print(deviceName.c_str());
-              netManager.broadcastUDP.endPacket();
+              netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, deviceName.c_str());
             }
           }
         }

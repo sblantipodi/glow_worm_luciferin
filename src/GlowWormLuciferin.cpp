@@ -159,6 +159,12 @@ void setup() {
   blockingMqtt = false;
   bootstrapManager.bootstrapSetup(NetManager::manageDisconnections, NetManager::manageHardwareButton,
                                   NetManager::callback, true, manageApRoot);
+#if defined(GLOW_WORM_MATTER) && CONFIG_IDF_TARGET_ESP32C5
+  if (mqttIP.isEmpty()) {
+    // PubSubClient reserves the full packet buffer at boot and accepts a minimum size of one byte.
+    QueueManager::getMqttClient().setBufferSize(1);
+  }
+#endif
 #endif
 
   // Color mode from configuration storage
@@ -236,7 +242,6 @@ void setup() {
   netManager.broadcastUDP.begin(UDP_BROADCAST_PORT);
   Serial.print("Listening on UDP port ");
   Serial.println(UDP_PORT);
-  netManager.prefsData.reserve(200);
   netManager.listenOnHttpGet();
 
 #if defined(ESP8266)
@@ -563,13 +568,11 @@ void mainLoop() {
 
           // Read RLE (Run-Length Encoding) for compressed transmission
           byte rleMode = 0;
-          bool rleReceived = false;
 
           static RleEntry rle[RLE_GRP_MAP_SIZE];
-          static uint8_t numRleEntries = 0;
-          // cumulative tables for O(1)/O(log) RLE lookups, rebuilt whenever rle[] is read
-          static uint16_t rleCumCount[RLE_GRP_MAP_SIZE + 1];
-          static uint16_t rleCumPhys[RLE_GRP_MAP_SIZE + 1];
+          static uint16_t totalPhys = 0; // Also validates subsequent frames sent without a map.
+          uint8_t numRleEntries = 0;
+          uint16_t numColorsToRead = numLedFromLuciferin;
 
           if (Serial.readBytes(&rleMode, 1) == 1) {
             if (rleMode == 1) {
@@ -581,12 +584,12 @@ void mainLoop() {
 
                 uint16_t rleBytesCount = numRleEntries * 2;
                 if (Serial.readBytes(reinterpret_cast<uint8_t*>(rle), rleBytesCount) == rleBytesCount) {
-                  if (numRleEntries < RLE_GRP_MAP_SIZE) {
-                    memset(&rle[numRleEntries], 0, (RLE_GRP_MAP_SIZE - numRleEntries) * sizeof(RleEntry));
+                  totalPhys = 0;
+                  numColorsToRead = 0;
+                  for (uint8_t entry = 0; entry < numRleEntries; entry++) {
+                    totalPhys += uint16_t(rle[entry].count) * rle[entry].size;
+                    numColorsToRead += rle[entry].count;
                   }
-                  // rebuild cumulative tables before the totalPhys validation
-                  rleBuildCumTables(rle, numRleEntries, rleCumCount, rleCumPhys);
-                  rleReceived = true;
                 } else {
                   while (Serial.available() > 0) Serial.read();
                   return;
@@ -603,8 +606,6 @@ void mainLoop() {
           // RLE reading finished
 
           // RLE VALIDATION: ensure total physical LEDs match expected count
-          uint16_t totalPhys = rleTotalPhys(rleCumPhys, numRleEntries);
-
           if (totalPhys != numLedFromLuciferin) {
             // Invalid RLE map → avoid buffer overflow
             while (Serial.available() > 0) Serial.read();
@@ -612,22 +613,16 @@ void mainLoop() {
           }
           // --- END RLE VALIDATION ---
 
-          // Color readings
-          uint16_t numColorsToRead = 0;
-          if (rleReceived) {
-            for (uint8_t i = 0; i < numRleEntries; i++) {
-              numColorsToRead += rle[i].count;
-            }
-          } else {
-            numColorsToRead = numLedFromLuciferin;
-          }
           // Security clamp
           if (numColorsToRead > numLedFromLuciferin) {
             numColorsToRead = numLedFromLuciferin;
           }
 
-          uint16_t physIndex = rleComputePhysOffset(rle, rleCumCount, rleCumPhys, numRleEntries, 0);
+          uint16_t physIndex = 0;
           uint16_t colorIndex = 0;
+          uint8_t nextEntry = 0;
+          uint16_t groupEnd = 0;
+          uint8_t groupSize = 1;
 
           while (colorIndex < numColorsToRead) {
             byte r, g, b;
@@ -643,7 +638,11 @@ void mainLoop() {
                 while (Serial.available() > 0) Serial.read();
                 return;
               }
-              uint8_t groupSize = rleReceived ? rleGetGroupSize(rle, rleCumCount, numRleEntries, colorIndex) : 1;
+              while (colorIndex == groupEnd && nextEntry < numRleEntries) {
+                const RleEntry &entry = rle[nextEntry++];
+                groupEnd += entry.count;
+                groupSize = entry.size;
+              }
               for (uint8_t rep = 0; rep < groupSize; rep++) {
                 if (physIndex >= ledManager.dynamicLedNum) {
                   break;
