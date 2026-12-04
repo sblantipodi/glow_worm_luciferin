@@ -223,6 +223,12 @@ public:
 
     static void checkConnection();
 
+#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+    static void loadNetworkPreferences();
+    static bool wifiDisabled();
+    static void startEthernetOnly();
+#endif
+
     static void setLeds();
 
     static void setLeds(JsonDocument &command);

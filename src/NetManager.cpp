@@ -29,6 +29,7 @@
 #endif
 #if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
 #include <algorithm>
+#include <esp_mac.h>
 #include <lwip/sockets.h>
 
 bool LuciferinUDP::begin(uint16_t port) {
@@ -458,6 +459,114 @@ void NetManager::fromUDPStreamToStrip(char (&payload)[UDP_MAX_BUFFER_SIZE]) {
 
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
 
+#if defined(ARDUINO_ARCH_ESP32)
+namespace {
+constexpr char wifiDisabledKey[] = "wifiDisabled";
+bool ethernetOnly = false;
+
+bool isEthernetDeviceSupported(int device) {
+#if CONFIG_IDF_TARGET_ESP32
+  if (device >= 1 && device <= 9) return true;
+#endif
+  return device >= spiStartIdx && device <= spiStartIdx + 2;
+}
+
+void maintainEthernetConnection() {
+  static unsigned long lastWatchdogReset = 0;
+  const unsigned long now = millis();
+  if (now - lastWatchdogReset >= DELAY_500) {
+    lastWatchdogReset = now;
+    esp_task_wdt_reset();
+  }
+
+  static IPAddress lastIp(0, 0, 0, 0);
+  const IPAddress ip = ETH.connected() && ETH.hasIP() ? ETH.localIP() : IPAddress(0, 0, 0, 0);
+  ethConnected = static_cast<uint32_t>(ip) != 0;
+  if (ip != lastIp) {
+    microcontrollerIP = ip.toString();
+    lastIp = ip;
+  }
+
+  static bool servicesStarted = false;
+  if (!servicesStarted) {
+    if (!ethConnected) return;
+    BootstrapManager::initMqttOta(NetManager::callback);
+    servicesStarted = true;
+  }
+  ArduinoOTA.handle();
+  if (!mqttIP.isEmpty()) {
+    static QueueManager queue;
+    queue.queueLoop(NetManager::manageDisconnections, NetManager::manageQueueSubscription,
+                    NetManager::manageHardwareButton);
+  }
+}
+} // namespace
+
+void NetManager::loadNetworkPreferences() {
+  const JsonDocument settings = BootstrapManager::readLittleFS(F("setup.json"));
+  const int device = settings[F("ethd")].as<int>();
+  ethernetOnly = settings[wifiDisabledKey] == true && isEthernetDeviceSupported(device);
+  if (!ethernetOnly || !WifiManager::isWifiConfigured()) return;
+
+  // Use the saved network configuration even if the build has default Wi-Fi credentials.
+  ethd = device;
+  if (ethd == spiStartIdx) {
+    mosi = settings[F("mosi")].as<int8_t>();
+    miso = settings[F("miso")].as<int8_t>();
+    sclk = settings[F("sclk")].as<int8_t>();
+    cs = settings[F("cs")].as<int8_t>();
+  }
+  deviceName = Helpers::getValue(settings[F("deviceName")]).substring(0, DEVICE_NAME_MAX_LEN);
+  microcontrollerIP = Helpers::getValue(settings[F("microcontrollerIP")]);
+  qsid = Helpers::getValue(settings[F("qsid")]);
+  qpass = Helpers::getValue(settings[F("qpass")]);
+  mqttIP = Helpers::getValue(settings[F("mqttIP")]);
+  mqttPort = Helpers::getValue(settings[F("mqttPort")]);
+  mqttuser = Helpers::getValue(settings[F("mqttuser")]);
+  mqttpass = Helpers::getValue(settings[F("mqttpass")]);
+  additionalParam = Helpers::getValue(settings[F("additionalParam")]);
+  const String savedOtaPassword = Helpers::getValue(settings[F("OTApass")]);
+  if (!savedOtaPassword.isEmpty()) OTApass = savedOtaPassword;
+}
+
+bool NetManager::wifiDisabled() {
+  return ethernetOnly;
+}
+
+void NetManager::startEthernetOnly() {
+  WiFi.mode(WIFI_OFF);
+
+  // Preserve the device identifier used by Firefly even with the Wi-Fi radio off.
+  uint8_t mac[6];
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+    char address[18];
+    snprintf(address, sizeof(address), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    MAC = address;
+  }
+
+  Network.onEvent([](arduino_event_id_t) { ETH.setHostname(deviceName.c_str()); }, ARDUINO_EVENT_ETH_START);
+  EthManager::connectToEthernet(ethd, mosi, miso, sclk, cs);
+  IPAddress ip;
+  dhcpInUse = !ip.fromString(microcontrollerIP) || ip.type() != IPv4 || static_cast<uint32_t>(ip) == 0;
+  if (!dhcpInUse) {
+    IPAddress gateway, subnet, dns;
+    gateway.fromString(IP_GATEWAY);
+    subnet.fromString(IP_SUBNET);
+    dns.fromString(IP_DNS);
+    ETH.config(ip, gateway, subnet, dns);
+  }
+
+  isConfigFileOk = true;
+  esp_task_wdt_config_t watchdog = {.timeout_ms = 3000, .trigger_panic = true};
+  esp_task_wdt_init(&watchdog);
+  esp_task_wdt_add(nullptr);
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
+  Serial.setTxTimeoutMs(0);
+#endif
+}
+#endif
+
 /**
  * MANAGE WIFI AND MQTT DISCONNECTION
  */
@@ -742,7 +851,16 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
     prefsData += dhcpInUse;
     prefsData += F("\",\"ethd\":\"");
     prefsData += ethd;
-    prefsData += F("\",\"mqttuser\":\"");
+    prefsData += F("\"");
+#if defined(ARDUINO_ARCH_ESP32)
+    prefsData += wifiDisabled() ? F(",\"wifiDisabled\":true") : F(",\"wifiDisabled\":false");
+#if CONFIG_IDF_TARGET_ESP32
+    prefsData += F(",\"ethRmii\":true");
+#else
+    prefsData += F(",\"ethRmii\":false");
+#endif
+#endif
+    prefsData += F(",\"mqttuser\":\"");
     prefsData += mqttuser;
     prefsData += F("\",\"mqttIp\":\"");
     prefsData += mqttIP;
@@ -794,7 +912,10 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
   });
   server.on(F("/setting"), []() {
     stopUDP();
-    httpCallback(processFirmwareConfigWithReboot);
+    bootstrapManager.jsonDoc.clear();
+    String payload = server.arg(F("payload"));
+    bootstrapManager.parseHttpMsg(payload, payload.length());
+    if (!processFirmwareConfigWithReboot()) startUDP();
   });
 }
 
@@ -1030,17 +1151,20 @@ bool NetManager::processFirmwareConfigWithReboot() {
     doc[F("ethd")] = bootstrapManager.jsonDoc[F("ethd")].isNull() ? String(ethd) : setEthd;
 
 #if defined(ARDUINO_ARCH_ESP32)
-    if (bootstrapManager.jsonDoc[F("ethd")].isNull() && ethd == 100) {
-      doc[F("mosi")] = mosi;
-      doc[F("miso")] = miso;
-      doc[F("sclk")] = sclk;
-      doc[F("cs")] = cs;
+    const int device = doc[F("ethd")].as<int>();
+    if (device > 0 && !isEthernetDeviceSupported(device)) {
+      server.sendHeader(F("Access-Control-Allow-Origin"), "*");
+      server.send(400, F("text/plain"), F("Error: unsupported Ethernet device."));
+      return false;
     }
-    else if (!bootstrapManager.jsonDoc[F("ethd")].isNull()) {
-      doc[F("mosi")] = bootstrapManager.jsonDoc[F("mosi")];
-      doc[F("miso")] = bootstrapManager.jsonDoc[F("miso")];
-      doc[F("sclk")] = bootstrapManager.jsonDoc[F("sclk")];
-      doc[F("cs")] = bootstrapManager.jsonDoc[F("cs")];
+    const JsonVariantConst disableWifi = bootstrapManager.jsonDoc[wifiDisabledKey];
+    doc[wifiDisabledKey] = device > 0 && (disableWifi | wifiDisabled());
+    if (device == spiStartIdx) {
+      const auto &request = bootstrapManager.jsonDoc;
+      doc[F("mosi")] = request[F("mosi")].isNull() ? mosi : request[F("mosi")].as<int>();
+      doc[F("miso")] = request[F("miso")].isNull() ? miso : request[F("miso")].as<int>();
+      doc[F("sclk")] = request[F("sclk")].isNull() ? sclk : request[F("sclk")].as<int>();
+      doc[F("cs")] = request[F("cs")].isNull() ? cs : request[F("cs")].as<int>();
     }
 #endif
 
@@ -1066,30 +1190,25 @@ bool NetManager::processFirmwareConfigWithReboot() {
     doc[F("additionalParam")] = !bootstrapManager.jsonDoc[F("additionalParam")].isNull()
                                   ? additionalParam
                                   : String(gpioInUse);
-    content = F("Success: rebooting the microcontroller using your credentials.");
-    statusCode = 200;
   }
   else {
-    content = F("Error: missing required fields.");
-    statusCode = 404;
-    Serial.println(F("Sending 404"));
+    server.sendHeader(F("Access-Control-Allow-Origin"), "*");
+    server.send(404, F("text/plain"), F("Error: missing required fields."));
+    return false;
   }
-  delay(DELAY_200);
+
+  // Keep the previous network configuration if the new one cannot be written.
+  File jsonFile = LittleFS.open("/setup.tmp", FILE_WRITE);
+  const bool written = jsonFile && !doc.overflowed() && serializeJson(doc, jsonFile) == measureJson(doc);
+  jsonFile.close();
   server.sendHeader(F("Access-Control-Allow-Origin"), "*");
-  server.send(statusCode, F("text/plain"), content);
+  if (!written || !LittleFS.rename("/setup.tmp", "/setup.json")) {
+    LittleFS.remove("/setup.tmp");
+    server.send(500, F("text/plain"), F("Error: could not save network settings."));
+    return false;
+  }
+  server.send(200, F("text/plain"), F("Success: rebooting the microcontroller using your credentials."));
   delay(DELAY_200);
-  // Write to LittleFS
-  Serial.println(F("Saving setup.json"));
-  File jsonFile = LittleFS.open("/setup.json", FILE_WRITE);
-  if (!jsonFile) {
-    Serial.println(F("Failed to open [setup.json] file for writing"));
-  }
-  else {
-    serializeJsonPretty(doc, Serial);
-    serializeJson(doc, jsonFile);
-    jsonFile.close();
-    Serial.println(F("[setup.json] written correctly"));
-  }
   if (!bootstrapManager.jsonDoc[F("lednum")].isNull()) {
     delay(DELAY_200);
     Serial.println(F("Saving lednum"));
@@ -1643,8 +1762,14 @@ void NetManager::executeMqttSwap(const String& customtopic) {
  */
 void NetManager::checkConnection() {
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
-  // Bootsrap loop() with Wifi, MQTT and OTA functions
-  bootstrapManager.bootstrapLoop(manageDisconnections, manageQueueSubscription, manageHardwareButton);
+#if defined(ARDUINO_ARCH_ESP32)
+  if (wifiDisabled()) {
+    maintainEthernetConnection();
+  } else
+#endif
+  {
+    bootstrapManager.bootstrapLoop(manageDisconnections, manageQueueSubscription, manageHardwareButton);
+  }
   server.handleClient();
   currentMillisCheckConn = millis();
   if (currentMillisCheckConn - prevMillisCheckConn1 > 1000) {

@@ -38,6 +38,9 @@ void setup() {
     sbPin = sbPinFromStorage.toInt();
   }
   BootstrapManager::isWifiConfigured();
+#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+  NetManager::loadNetworkPreferences();
+#endif
   LedManager::manageBuiltInLed(0, 240, 255);
 
   firmwareVersion = VERSION;
@@ -127,7 +130,11 @@ void setup() {
   }
   else if (!ap.isEmpty() && ap != ERROR && ap.toInt() == 12) {
     bootstrapManager.littleFsInit();
+#if defined(ARDUINO_ARCH_ESP32)
+    if (!NetManager::wifiDisabled()) BootstrapManager::isWifiConfigured();
+#else
     BootstrapManager::isWifiConfigured();
+#endif
     setApState(13);
     ledManager.stateOn = true;
     LedManager::setColorLoop(255, 75, 0);
@@ -139,7 +146,11 @@ void setup() {
   }
   else {
     bootstrapManager.littleFsInit();
+#if defined(ARDUINO_ARCH_ESP32)
+    if (NetManager::wifiDisabled() || BootstrapManager::isWifiConfigured()) {
+#else
     if (BootstrapManager::isWifiConfigured()) {
+#endif
       configureLeds();
     }
   }
@@ -155,10 +166,21 @@ void setup() {
   Serial.print(F("\nMQTT topic in use="));
   Serial.println(netManager.topicInUse);
 
-  // Bootsrap setup() with Wifi and MQTT functions
   blockingMqtt = false;
-  bootstrapManager.bootstrapSetup(NetManager::manageDisconnections, NetManager::manageHardwareButton,
-                                  NetManager::callback, true, manageApRoot);
+  // A saved setup file can still lack Wi-Fi credentials after using Ethernet only.
+  const bool missingSsid = qsid.isEmpty() || (qsid == F("XXX") && (qpass.isEmpty() || qpass == F("XXX")));
+  if (ethd <= 0 && missingSsid) {
+    forceWebServer = true;
+  }
+#if defined(ARDUINO_ARCH_ESP32)
+  if (NetManager::wifiDisabled()) {
+    NetManager::startEthernetOnly();
+  } else
+#endif
+  {
+    bootstrapManager.bootstrapSetup(NetManager::manageDisconnections, NetManager::manageHardwareButton,
+                                    NetManager::callback, true, manageApRoot);
+  }
 #if defined(GLOW_WORM_MATTER) && CONFIG_IDF_TARGET_ESP32C5
   if (mqttIP.isEmpty()) {
     // PubSubClient reserves the full packet buffer at boot and accepts a minimum size of one byte.
