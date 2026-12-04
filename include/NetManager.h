@@ -45,7 +45,7 @@ struct RleEntry {
 // currentFrameValid, lastProcessedChunkNum, lastChunkFrame) is defined in NetManager.cpp
 // Keeping the definitions out of this header avoids a 500+ byte BSS copy in every TU.
 
-// RLE helpers shared by the UDP and serial paths. The group map (rle[]) expands
+// The UDP group map (rle[]) expands
 // virtual colors onto the strip: entry {count, size} = "the next `count` colors
 // each use `size` consecutive physical LEDs". rleBuildCumTables() rebuilds the
 // prefix sums at every site that writes rle[], so per-color lookups are O(log)
@@ -101,19 +101,50 @@ inline uint16_t rleTotalPhys(const uint16_t *cumPhys, uint8_t numEntries) {
     return cumPhys[numEntries];
 }
 
+// Full ESP32 builds receive directly into the caller's buffer and send
+// complete messages. NetworkUDP otherwise reserves a TX buffer per open port.
+#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+class LuciferinUDP {
+    int fd = -1;
+    IPAddress sender;
+
+public:
+    bool begin(uint16_t port);
+    void stop();
+    int readPacket(char *buffer, size_t capacity);
+    IPAddress remoteIP() const { return sender; }
+    void sendText(IPAddress destination, uint16_t port, const char *text);
+    void sendText(IPAddress destination, uint16_t port, const __FlashStringHelper *text) {
+        sendText(destination, port, reinterpret_cast<const char *>(text));
+    }
+};
+#else
+class LuciferinUDP : public WiFiUDP {
+public:
+    int readPacket(char *buffer, size_t capacity) {
+        return parsePacket() > 0 ? read(buffer, capacity) : -1;
+    }
+
+    template<typename T>
+    void sendText(IPAddress destination, uint16_t port, const T *text) {
+        if (beginPacket(destination, port)) {
+            print(text);
+            endPacket();
+        }
+    }
+};
+#endif
+
 class NetManager {
 
 public:
 
-    WiFiUDP UDP;
-    WiFiUDP broadcastUDP;
+    LuciferinUDP UDP;
+    LuciferinUDP broadcastUDP;
 
     #define UDP_PORT 4210 // this value must match with the one in Firefly Luciferin
     #define UDP_BROADCAST_PORT 5001 // this value must match with the one in Firefly Luciferin
     char packet[UDP_MAX_BUFFER_SIZE];
-    char packetBroadcast[UDP_BR_MAX_BUFFER_SIZE];
-    char broadCastAddress[UDP_BR_MAX_BUFFER_SIZE];
-    char dname[UDP_BR_MAX_BUFFER_SIZE];
 
     String lightStateTopic = "lights/glowwormluciferin";
     String updateStateTopic = "lights/glowwormluciferin/update";
@@ -139,8 +170,6 @@ public:
 
     [[maybe_unused]] static boolean firmwareUpgrade;
     static size_t updateSize;
-    String prefsData; // save space on default constructor
-    char STOP_FF[50] = "{\"state\":\"ON\",\"startStopInstances\":\"STOP\"}";
 
     void getUDPStream();
 
@@ -193,6 +222,12 @@ public:
     static void sendStatus();
 
     static void checkConnection();
+
+#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+    static void loadNetworkPreferences();
+    static bool wifiDisabled();
+    static void startEthernetOnly();
+#endif
 
     static void setLeds();
 
