@@ -33,7 +33,6 @@ constexpr uint8_t GPIO_DISABLED = 255;
 #define LDR_DIVIDER 4096
 #endif
 #define SERIAL_SIZE_RX 4096
-#define RLE_GRP_MAP_SIZE 250
 
 #define CONFIG_NUM_PARAMS 20
 #define CONFIG_PREFIX_LENGTH 6

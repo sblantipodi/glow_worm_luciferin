@@ -65,6 +65,7 @@ int LuciferinUDP::readPacket(char *buffer, size_t capacity) {
   const int count = lwip_recvfrom(fd, buffer, capacity, MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&source), &size);
   if (count < 0) return -1;
   sender = IPAddress(source.sin_addr.s_addr);
+  senderPort = ntohs(source.sin_port);
   return std::min(count, static_cast<int>(capacity));
 }
 
@@ -149,54 +150,44 @@ static IPAddress localDiscoveryBroadcast() {
                    localIp[2] | ~subnet[2], localIp[3] | ~subnet[3]);
 }
 
-bool udpFrameReady = false;
-RleEntry rle[RLE_GRP_MAP_SIZE];
-uint8_t numRleEntries = 0;
-bool rleTableValid = false;
-uint16_t cachedRleTotalPhys = 0;
-uint8_t cachedRleFrameNum = 0;
-bool currentFrameValid = false;
-uint8_t lastProcessedChunkNum = 0;
-uint8_t lastChunkFrame = 0;
-// cumulative tables for O(1)/O(log) RLE lookups: rebuilt by rleBuildCumTables() at every site that writes rle[]
-uint16_t rleCumCount[RLE_GRP_MAP_SIZE + 1];
-uint16_t rleCumPhys[RLE_GRP_MAP_SIZE + 1];
+static UdpFrameReceiver udpFrames;
 
-/**
- * Parse UDP packet
- */
+static void prepareUdpFrame(const UdpFrameReceiver &frame) {
+  if (ledManager.dynamicLedNum != frame.ledCount()) {
+    LedManager::setNumLed(frame.ledCount());
+    ledManager.initLeds();
+  }
+  const bool ldr = Globals::isLdrEnabled();
+  if (!ldr) brightness = frame.brightness();
+  const bool blank = ldr && ldrInterval != 0 && ldrReading && ldrTurnOff;
+  const auto *pixels = frame.pixels();
+  for (uint16_t i = 0; i < frame.ledCount(); ++i) {
+    if (blank) ledManager.setPixelColor(i, 0, 0, 0);
+    else ledManager.setPixelColor(i, pixels[i].r, pixels[i].g, pixels[i].b);
+  }
+}
+
+static void showUdpFrame() {
+  lastStream = lastUdpMsgReceived = millis();
+  ++framerateCounter;
+  ledManager.ledShow();
+}
+
 void NetManager::getUDPStream() {
   yield();
   if (!servingWebPages) {
-    uint8_t packetsProcessed = 0;
-    bool packetLimitReached = false;
-
-    // Drain the UDP queue before showing LEDs. If the sender is faster than ledShow(),
-    // older frames can pile up here; consuming them first lets us keep the latest frame.
-    int len;
-    while ((len = UDP.readPacket(packet, sizeof(packet) - 1)) >= 0) {
-      //Serial.printf("UDP packet size: %d - > Free heap: %d, Max block: %d\n", len, ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
-      if (effect == Effect::GlowWormWifi && len > 20) {
-        packet[len] = '\0';
-        fromUDPStreamToStrip(packet);
-      }
-      packetsProcessed++;
-      if (packetsProcessed >= UDP_MAX_PACKETS_PER_LOOP) {
-        packetLimitReached = true;
-        break;
-      }
+    if (effect != Effect::GlowWormWifi) udpFrames.reset();
+    udpFrames.drain([this](uint16_t &port, uint32_t &now) -> const char * {
+      int len = UDP.readPacket(packet, sizeof(packet));
+      if (len < 0) return nullptr;
       yield();
-    }
+      port = UDP.remotePort();
+      now = millis();
+      if (effect != Effect::GlowWormWifi || len >= int(sizeof(packet))) return "";
+      packet[len] = '\0';
+      return packet;
+    }, prepareUdpFrame, showUdpFrame);
 
-    // Show only after the queue has been drained. If the packet cap was reached,
-    // we are still behind, so drop this ready frame and continue catching up next loop.
-    if (udpFrameReady && !packetLimitReached) {
-      framerateCounter++;
-      ledManager.ledShow();
-      udpFrameReady = false;
-    } else if (packetLimitReached) {
-      udpFrameReady = false;
-    }
     // If packet received...
     int lenBroadcast = broadcastUDP.readPacket(packet, UDP_BR_MAX_BUFFER_SIZE - 1);
     if (lenBroadcast < 0) {
@@ -233,227 +224,6 @@ void NetManager::getUDPStream() {
         }
       }
     }
-  }
-}
-
-/**
- * Parse a "DPsoftwareGRP,<numLedsPhysical>,<numRleEntries>,<count1>x<size1>,...,<frameNum>" packet
- * and cache the RLE table for use by fromUDPStreamToStrip().
- * @param saveptr strtok_r state, already positioned after "DPsoftwareGRP"
- */
-void NetManager::parseRleGroupMap(char* saveptr) {
-  char delimiters[] = ",";
-  char* ptrAtoi;
-
-  char* ptr = strtok_r(nullptr, delimiters, &saveptr);
-  if (!ptr) { rleTableValid = false; return; }
-  uint16_t numLedsPhysical = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  if (!ptr) { rleTableValid = false; return; }
-  uint8_t entries = strtoul(ptr, &ptrAtoi, 10);
-  if (entries > RLE_GRP_MAP_SIZE) {
-    rleTableValid = false;
-    Serial.println(F("RLE group map too big"));
-    return;
-  }
-
-  for (uint8_t idx = 0; idx < entries; idx++) {
-    ptr = strtok_r(nullptr, delimiters, &saveptr);
-    if (!ptr) { rleTableValid = false; return; }
-    char* xPtr = strchr(ptr, 'x');
-    if (!xPtr) { rleTableValid = false; return; }
-    *xPtr = '\0';
-    rle[idx].count = strtoul(ptr, &ptrAtoi, 10);
-    rle[idx].size = strtoul(xPtr + 1, &ptrAtoi, 10);
-  }
-  // rebuild cumulative tables; totalPhys comes from them
-  rleBuildCumTables(rle, entries, rleCumCount, rleCumPhys);
-  uint16_t totalPhys = rleTotalPhys(rleCumPhys, entries);
-
-  if (totalPhys != numLedsPhysical) {
-    rleTableValid = false;
-    Serial.println(F("RLE group map total physical size mismatch"));
-    return;
-  }
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr); // frameNum
-  if (!ptr) { rleTableValid = false; return; }
-  cachedRleFrameNum = strtoul(ptr, &ptrAtoi, 10);
-
-  numRleEntries = entries;
-  cachedRleTotalPhys = totalPhys;
-  rleTableValid = true;
-}
-
-/**
- * Get data from the stream and send to the strip
- * @param payload stream data
- */
-void NetManager::fromUDPStreamToStrip(char (&payload)[UDP_MAX_BUFFER_SIZE]) {
-  uint32_t myLeds;
-  char delimiters[] = ",";
-  char* ptr;
-  char* saveptr;
-  char* ptrAtoi;
-
-  ptr = strtok_r(payload, delimiters, &saveptr);
-  if (!ptr) return;
-
-  if (strcmp(ptr, "DPsoftwareGRP") == 0) {
-    // A group map belongs to a new frame sequence; do not show a pending older frame.
-    udpFrameReady = false;
-    parseRleGroupMap(saveptr);
-    return;
-  }
-  if (strcmp(ptr, "DPsoftware") != 0) return;
-
-  lastUdpMsgReceived = millis();
-
-  // Header
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint16_t numLedFromLuciferin = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t audioBrightness = strtoul(ptr, &ptrAtoi, 10);
-  if (brightness != audioBrightness && !Globals::isLdrEnabled()) {
-    brightness = audioBrightness;
-  }
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t chunkTot = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t chunkNum = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t incomingFrameNum = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  bool rleInline = (strcmp(ptr, "1") == 0);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr); // numRleEntries (se inline) oppure primo colore
-
-  if (chunkNum == 0) {
-    // A new frame starts here. Any previous complete-but-not-shown frame is now stale.
-    udpFrameReady = false;
-    if (rleInline) {
-      numRleEntries = strtoul(ptr, &ptrAtoi, 10);
-      if (numRleEntries > RLE_GRP_MAP_SIZE) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map too big"));
-        return;
-      }
-      ptr = strtok_r(nullptr, delimiters, &saveptr);
-
-      uint8_t idx = 0;
-      while (idx < numRleEntries && ptr != nullptr) {
-        char* xPtr = strchr(ptr, 'x');
-        if (!xPtr) break;
-        *xPtr = '\0';
-        rle[idx].count = strtoul(ptr, &ptrAtoi, 10);
-        rle[idx].size = strtoul(xPtr + 1, &ptrAtoi, 10);
-        idx++;
-        ptr = strtok_r(nullptr, delimiters, &saveptr);
-      }
-      if (idx != numRleEntries) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map too short"));
-        return;
-      }
-      // rebuild cumulative tables; totalPhys comes from them
-      rleBuildCumTables(rle, numRleEntries, rleCumCount, rleCumPhys);
-      uint16_t totalPhys = rleTotalPhys(rleCumPhys, numRleEntries);
-      if (totalPhys != numLedFromLuciferin) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map total physical size mismatch"));
-        return;
-      }
-      rleTableValid = true;
-      cachedRleTotalPhys = totalPhys;
-      cachedRleFrameNum = incomingFrameNum;
-    } else {
-      // RLE map received on a separate packet (DPsoftwareGRP)
-      if (!rleTableValid
-          || cachedRleTotalPhys != numLedFromLuciferin
-          || cachedRleFrameNum != incomingFrameNum) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map not valid"));
-        return;
-      }
-      // ptr punta già al primo colore
-    }
-
-    currentFrameValid = true;
-    lastChunkFrame = incomingFrameNum;
-    lastProcessedChunkNum = 0;
-  }
-  else {
-    if (!currentFrameValid
-        || incomingFrameNum != lastChunkFrame
-        || chunkNum != lastProcessedChunkNum + 1) {
-      currentFrameValid = false;
-      udpFrameReady = false;
-      Serial.println(F("Frame out of order"));
-      return;
-    }
-    lastProcessedChunkNum = chunkNum;
-  }
-
-  // No led fallback
-  if (numLedFromLuciferin == 0) {
-    effect = Effect::solid;
-    currentFrameValid = false;
-    Serial.println(F("No LEDs in frame"));
-    return;
-  }
-
-  // Update LED number
-  if (ledManager.dynamicLedNum != numLedFromLuciferin) {
-    LedManager::setNumLed(numLedFromLuciferin);
-    ledManager.initLeds();
-  }
-
-  // Calculate offset for this chunk
-  uint16_t colorIndex = UDP_CHUNK_SIZE * chunkNum;
-  if (colorIndex >= numLedFromLuciferin) return;
-
-  uint16_t physIndex = rleComputePhysOffset(rle, rleCumCount, rleCumPhys, numRleEntries, colorIndex);
-
-  // Set the colors
-  while (ptr != nullptr) {
-    myLeds = strtoul(ptr, &ptrAtoi, 10);
-
-    uint8_t r = (myLeds >> 16) & 0xFF;
-    uint8_t g = (myLeds >> 8) & 0xFF;
-    uint8_t b = (myLeds >> 0) & 0xFF;
-
-    uint8_t groupSize = rleGetGroupSize(rle, rleCumCount, numRleEntries, colorIndex);
-
-    for (uint8_t rep = 0; rep < groupSize; rep++) {
-      if (physIndex >= ledManager.dynamicLedNum) {
-        break;
-      }
-      if (ldrInterval != 0 && Globals::isLdrEnabled() && ldrReading && ldrTurnOff) {
-        ledManager.setPixelColor(physIndex, 0, 0, 0);
-      }
-      else {
-        ledManager.setPixelColor(physIndex, r, g, b);
-      }
-      physIndex++;
-    }
-
-    colorIndex++;
-    ptr = strtok_r(nullptr, delimiters, &saveptr);
-  }
-
-  // Show after the last chunk has been received
-  if (effect != Effect::solid && chunkNum == chunkTot - 1) {
-    lastStream = millis();
-    // Defer ledShow() to getUDPStream(), after queued packets have been drained.
-    // This keeps latency low when Firefly sends more FPS than the strip can display.
-    udpFrameReady = true;
-    currentFrameValid = false;
   }
 }
 
@@ -678,6 +448,18 @@ void NetManager::listenOnHttpGet() {
     stopUDP();
     server.send_P(200, PSTR("text/html"), settingsPage, sizeof(settingsPage) - 1);
     startUDP();
+  });
+  // Cumulative since boot. Reading the counters leaves the stream socket open.
+  server.on(F("/udpStats"), []() {
+    const auto &s = udpFrames.stats;
+    char data[224];
+    snprintf(data, sizeof(data),
+             "{\"packets\":%lu,\"received\":%lu,\"shown\":%lu,\"dropped\":%lu,"
+             "\"incomplete\":%lu,\"rejectedPackets\":%lu,\"limitHits\":%lu}",
+             (unsigned long)s.packets, (unsigned long)s.received, (unsigned long)s.shown,
+             (unsigned long)s.dropped, (unsigned long)s.incomplete,
+             (unsigned long)s.rejectedPackets, (unsigned long)s.limitHits);
+    server.send(200, F("application/json"), data);
   });
   server.on(F("/prefs"), [this]() {
     // All fields are bounded (ffeffect clamped to FFEFFECT_MAX_LEN at every write site),
@@ -982,6 +764,7 @@ void NetManager::setLeds(JsonDocument &command) {
  * Stop UDP broadcast while serving pages
  */
 void NetManager::stopUDP() {
+  udpFrames.reset();
   netManager.UDP.stop();
   netManager.servingWebPages = true;
   delay(10);
