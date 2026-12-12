@@ -39,8 +39,6 @@ TaskHandle_t handleSerialTask = NULL; // fast Serial task pinned to CORE1
 PingESP pingESP;
 #endif
 
-// This must be a multiple of 3 (R;G;B). Serial buffer is read with a single block using Serial.readBytes(),
-// if there are many LEDs and buffer is too small, read the first block with Serial.readBytes() and then continue with Serial.read()
 int buttonState;            // the current reading from the input pin
 int lastButtonState = LOW;  // the previous reading from the input pin
 #if defined(ARDUINO_ARCH_ESP32)

@@ -22,7 +22,8 @@
 #include <string.h>
 
 namespace {
-// Reject missing fields, narrowing overflows and partial tokens.
+// Read a bounded decimal field and advance past its delimiter if present.
+// A NUL delimiter requires the field to end the datagram.
 bool number(const char *&p, uint32_t limit, char delimiter, uint32_t &value) {
     if (*p < '0' || *p > '9') return false;
     value = 0;
@@ -37,6 +38,8 @@ bool number(const char *&p, uint32_t limit, char delimiter, uint32_t &value) {
     return true;
 }
 
+// Validate the map against the physical LED count and count its RGB leaders.
+// A null groups pointer leaves the active map untouched during validation.
 bool readMap(const char *&p, uint32_t count, uint16_t &leaders, RleEntry *groups) {
     uint32_t entries, runs, size;
     if (!number(p, RLE_GRP_MAP_SIZE, ',', entries) || !entries) return false;
@@ -54,11 +57,50 @@ bool readMap(const char *&p, uint32_t count, uint16_t &leaders, RleEntry *groups
 }
 }
 
+/**
+ * Abandons an unfinished frame once, retaining its sequence watermark and
+ * source history. Late chunks and a replay of the same map stay ineligible.
+ * @param now local read or poll time in milliseconds, modulo 2^32
+ */
+void UdpFrameReceiver::expireAssembly(uint32_t now) {
+    if (!assembling() || now - frameStart < maxFrameAgeMs) return;
+    state = State::Expired;
+    ++stats.incomplete;
+    ++stats.expired;
+}
+
 void UdpFrameReceiver::reset() {
     if (assembling()) ++stats.incomplete;
     state = State::Idle;
+    // Allow port reuse after inactivity. Keep the last owner so a reconnect
+    // after a quiet period can still retire the socket it replaces.
+    if (sourceCount > 1) sourceCount = 1;
 }
 
+// Skip the current port. The remaining entries hold the most recently displaced ports.
+bool UdpFrameReceiver::retiredSource(uint16_t port) const {
+    for (uint8_t i = 1; i < sourceCount; ++i) {
+        if (sourcePorts[i] == port) return true;
+    }
+    return false;
+}
+
+// Move an accepted new source to the front, evicting the oldest port when full.
+void UdpFrameReceiver::rememberSource(uint16_t port) {
+    if (sourceCount < sourceHistorySize) ++sourceCount;
+    for (uint8_t i = sourceCount - 1; i > 0; --i) sourcePorts[i] = sourcePorts[i - 1];
+    sourcePorts[0] = port;
+}
+
+/**
+ * Validates a frame start or an unseen chunk of the active frame. A start
+ * that could overwrite live pixels must also pass a color check up front.
+ * @param p NUL-terminated datagram
+ * @param port sender's UDP port
+ * @param out zero-initialized header with pointers into the datagram on success
+ * @param pending whether a complete frame still needs its pixels for display
+ * @return true if the packet is eligible for assembly
+ */
 bool UdpFrameReceiver::decode(const char *p, uint16_t port, Packet &out, bool pending) {
     const bool separate = strncmp(p, "DPsoftwareGRP,", 14) == 0;
     if (!separate && strncmp(p, "DPsoftware,", 11) != 0) return false;
@@ -83,15 +125,16 @@ bool UdpFrameReceiver::decode(const char *p, uint16_t port, Packet &out, bool pe
         // Half-range comparison handles 255 -> 0. A new Firefly socket can
         // restart numbering, but only a valid frame start may switch ports.
         const uint8_t delta = out.id - sequence;
-        if (state != State::Idle && port == sourcePort && (delta == 0 || delta >= 128)) return false;
+        if (state != State::Idle && port == sourcePorts[0] && (delta == 0 || delta >= 128)) return false;
         out.map = p;
         // Keep an active map intact until the replacement is fully validated.
         if (!readMap(p, out.count, out.leaders, assembling() ? nullptr : groups)) return false;
         if (separate) return p == mapEnd;
     } else {
-        if (state != (out.chunk == 0 ? State::Map : State::Chunks) ||
-            port != sourcePort || out.id != sequence || out.count != physical ||
-            out.chunk != nextChunk) return false;
+        // Only a validated map can start or replace an assembly. Chunks
+        // arriving before it cannot be placed safely and are never queued.
+        if (!assembling() || port != sourcePorts[0] || out.id != sequence ||
+            out.count != physical || seenChunks[out.chunk]) return false;
         out.leaders = leaders;
     }
     if (out.chunks != (out.leaders + UDP_CHUNK_SIZE - 1u) / UDP_CHUNK_SIZE) return false;
@@ -101,7 +144,13 @@ bool UdpFrameReceiver::decode(const char *p, uint16_t port, Packet &out, bool pe
     return true;
 }
 
-bool UdpFrameReceiver::append(const Packet &packet, uint16_t port) {
+/**
+ * Starts a new assembly on a map and records each successfully expanded
+ * chunk exactly once. A missing chunk never delays a newer valid start.
+ * @param packet header validated by decode
+ * @return true if the map or colors were accepted
+ */
+bool UdpFrameReceiver::append(const Packet &packet) {
     if (packet.colors && packet.count > capacity) {
         // Grow on strip length changes, never as compression fluctuates.
         Pixel *larger = new (std::nothrow) Pixel[packet.count];
@@ -119,32 +168,59 @@ bool UdpFrameReceiver::append(const Packet &packet, uint16_t port) {
         }
         physical = packet.count;
         leaders = packet.leaders;
+        seenChunks.reset();
+        receivedChunks = 0;
+        cursorChunk = 0;
         group = 0;
         written = 0;
         remaining = groups[0].count;
     }
     if (packet.colors && !readColors(packet, true)) return false;
     sequence = packet.id;
-    sourcePort = port;
     if (!packet.colors) {
-        nextChunk = 0;
         state = State::Map;
     } else {
         if (!packet.chunk) level = packet.brightness;
-        nextChunk = packet.chunk + 1;
-        state = nextChunk == packet.chunks ? State::Complete : State::Chunks;
+        // Only count distinct, fully decoded chunks. The last one by index
+        // may have arrived while earlier portions of the strip were missing.
+        seenChunks[packet.chunk] = true;
+        ++receivedChunks;
+        state = receivedChunks == packet.chunks ? State::Complete : State::Chunks;
     }
     return true;
 }
 
+/**
+ * Validates one chunk and optionally expands its colors into the frame buffer.
+ * Ordered chunks reuse the RLE cursor. For a gap or a late arrival, locate
+ * the first leader by skipping whole runs in the validated map. A failed
+ * decode leaves the chunk eligible for a full retry until the original deadline.
+ * @param packet validated header with the exact leader and chunk counts
+ * @param write false for a dry run before replacing another frame
+ * @return true if the datagram contains exactly the expected colors
+ */
 bool UdpFrameReceiver::readColors(const Packet &packet, bool write) {
     const char *p = packet.colors;
-    const uint16_t left = packet.leaders - packet.chunk * UDP_CHUNK_SIZE;
+    const uint16_t first = packet.chunk * UDP_CHUNK_SIZE;
+    const uint16_t left = packet.leaders - first;
     const uint16_t expected = left < UDP_CHUNK_SIZE ? left : UDP_CHUNK_SIZE;
     // Commit the cursor only after all colors arrive. A retry can safely
     // overwrite a truncated chunk, without disturbing any earlier chunks.
     uint16_t index = written;
     uint8_t entry = group, runs = remaining;
+    if (write && packet.chunk != cursorChunk) {
+        uint16_t skip = first;
+        index = 0;
+        entry = 0;
+        // first < leaders, so the target lies within the validated map.
+        while (skip >= groups[entry].count) {
+            index += groups[entry].count * groups[entry].size;
+            skip -= groups[entry].count;
+            ++entry;
+        }
+        index += skip * groups[entry].size;
+        runs = groups[entry].count - skip;
+    }
     for (uint16_t i = 0; i < expected; ++i) {
         const bool negative = *p == '-';
         if (negative) ++p;
@@ -162,6 +238,7 @@ bool UdpFrameReceiver::readColors(const Packet &packet, bool write) {
     }
     if (write) {
         if (packet.chunk + 1 == packet.chunks && index != physical) return false;
+        cursorChunk = packet.chunk + 1;
         written = index;
         group = entry;
         remaining = runs;

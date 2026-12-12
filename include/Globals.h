@@ -25,7 +25,6 @@
 // GPIO value used to disable optional hardware.
 constexpr uint8_t GPIO_DISABLED = 255;
 
-#define SERIAL_TIMEOUT 5
 #if defined(ESP8266)
 #define LDR_DIVIDER 1024
 #endif
@@ -34,15 +33,10 @@ constexpr uint8_t GPIO_DISABLED = 255;
 #endif
 #define SERIAL_SIZE_RX 4096
 
-#define CONFIG_NUM_PARAMS 20
-#define CONFIG_PREFIX_LENGTH 6
-
 #include "BootstrapManager.h"
 #include "EffectsManager.h"
 #include "LedManager.h"
 #include "NetManager.h"
-
-const int DROP_THRESHOLD = SERIAL_SIZE_RX * 3 / 4;
 
 extern class BootstrapManager bootstrapManager;
 
@@ -51,12 +45,6 @@ extern class EffectsManager effectsManager;
 extern class LedManager ledManager;
 
 extern class NetManager netManager;
-
-// Change this number if you increase/decrease the usb serial config variables
-extern byte config[CONFIG_NUM_PARAMS];
-extern byte pre[CONFIG_PREFIX_LENGTH];
-extern uint8_t prefix[], hi, lo, chk, usbBrightness, gpio, baudRate, whiteTemp, fireflyEffect,
-        fireflyColorMode, fireflyColorOrder, ldrEn, ldrTo, ldrInt, ldrMn, ldrAction, relaySerialPin, relayInvPin, sbSerialPin, ldrSerialPin, gpioClock;
 
 enum class Effect {
     GlowWormWifi, GlowWorm, solid, fire, twinkle, bpm, rainbow, chase_rainbow, solid_rainbow, slowRainbow, randomColors,

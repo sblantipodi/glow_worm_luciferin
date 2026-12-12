@@ -152,6 +152,11 @@ static IPAddress localDiscoveryBroadcast() {
 
 static UdpFrameReceiver udpFrames;
 
+/**
+ * Copies a complete UDP frame into the strip buffer and applies its brightness
+ * when LDR control is inactive.
+ * @param frame receiver holding the expanded frame for this callback
+ */
 static void prepareUdpFrame(const UdpFrameReceiver &frame) {
   if (ledManager.dynamicLedNum != frame.ledCount()) {
     LedManager::setNumLed(frame.ledCount());
@@ -167,26 +172,63 @@ static void prepareUdpFrame(const UdpFrameReceiver &frame) {
   }
 }
 
+// DotStar uses synchronous software clocking. Its cost depends on the board.
+static uint32_t dotStarShowUs = 0;
+static uint16_t dotStarLedCount = 0;
+
+/**
+ * Checks whether displaying the older of two fresh frames can fit the remaining
+ * time budget. At 800 kbit/s each RGB pixel takes 30 us and each RGBW pixel
+ * takes 40 us, plus one reset per strip. RLE reduces UDP traffic only.
+ * @param ledCount physical LED count of the newer frame
+ * @param budgetUs time left for the older transfer in microseconds
+ * @return true if the strip is ready and no resize or long transfer is required
+ */
+static bool canShowUdpPair(uint16_t ledCount, uint32_t budgetUs) {
+  if (ledCount != ledManager.dynamicLedNum) return false;
+  uint32_t transferUs;
+  if (colorMode == 5) {
+    if (dotStarLedCount != ledCount || !dotStarShowUs) return false;
+    transferUs = dotStarShowUs;
+  } else {
+    transferUs = colorMode == 1 ? 30u * ledCount + 300u : 40u * ledCount + 80u;
+  }
+  return transferUs <= budgetUs && ledManager.canShow();
+}
+
+/**
+ * Updates stream liveness and FPS only for frames submitted to the strip.
+ * Sample the synchronous DotStar transfer for future pair decisions.
+ */
 static void showUdpFrame() {
   lastStream = lastUdpMsgReceived = millis();
   ++framerateCounter;
+  const bool dotStar = colorMode == 5;
+  const uint32_t startUs = dotStar ? micros() : 0;
   ledManager.ledShow();
+  if (dotStar) {
+    dotStarShowUs = micros() - startUs;
+    dotStarLedCount = ledManager.dynamicLedNum;
+  }
 }
 
+/**
+ * Drains stream packets before processing discovery. A single local clock
+ * measures assembly and preparation, including time spent resizing the strip.
+ */
 void NetManager::getUDPStream() {
   yield();
   if (!servingWebPages) {
     if (effect != Effect::GlowWormWifi) udpFrames.reset();
-    udpFrames.drain([this](uint16_t &port, uint32_t &now) -> const char * {
+    udpFrames.drain([this](uint16_t &port) -> const char * {
       int len = UDP.readPacket(packet, sizeof(packet));
       if (len < 0) return nullptr;
       yield();
       port = UDP.remotePort();
-      now = millis();
       if (effect != Effect::GlowWormWifi || len >= int(sizeof(packet))) return "";
       packet[len] = '\0';
       return packet;
-    }, prepareUdpFrame, showUdpFrame);
+    }, prepareUdpFrame, showUdpFrame, []() -> uint32_t { return millis(); }, canShowUdpPair);
 
     // If packet received...
     int lenBroadcast = broadcastUDP.readPacket(packet, UDP_BR_MAX_BUFFER_SIZE - 1);
@@ -441,7 +483,7 @@ void NetManager::swapTopicSubscribe() {
 }
 
 /**
- * List on HTTP GET
+ * Registers HTTP GET endpoints, including the cumulative UDP streaming counters.
  */
 void NetManager::listenOnHttpGet() {
   server.on(F("/"), []() {
@@ -455,10 +497,10 @@ void NetManager::listenOnHttpGet() {
     char data[224];
     snprintf(data, sizeof(data),
              "{\"packets\":%lu,\"received\":%lu,\"shown\":%lu,\"dropped\":%lu,"
-             "\"incomplete\":%lu,\"rejectedPackets\":%lu,\"limitHits\":%lu}",
+             "\"incomplete\":%lu,\"rejectedPackets\":%lu,\"limitHits\":%lu,\"expired\":%lu}",
              (unsigned long)s.packets, (unsigned long)s.received, (unsigned long)s.shown,
              (unsigned long)s.dropped, (unsigned long)s.incomplete,
-             (unsigned long)s.rejectedPackets, (unsigned long)s.limitHits);
+             (unsigned long)s.rejectedPackets, (unsigned long)s.limitHits, (unsigned long)s.expired);
     server.send(200, F("application/json"), data);
   });
   server.on(F("/prefs"), [this]() {

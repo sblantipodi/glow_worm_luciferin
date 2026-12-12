@@ -21,6 +21,27 @@
 #include "LedManager.h"
 
 /**
+ * Polls the sole active strip without waiting. The independent built-in status
+ * LED does not participate in streaming.
+ * @return false while the strip is transmitting or has not been initialized
+ */
+bool LedManager::canShow() const {
+#if defined(ARDUINO_ARCH_ESP32)
+  if (ledsEsp32) return ledsEsp32->CanShow();
+  if (ledsEsp32Rgbw) return ledsEsp32Rgbw->CanShow();
+  return ledsEsp32DotStar && ledsEsp32DotStar->CanShow();
+#else
+  if (ledsDma) return ledsDma->CanShow();
+  if (ledsDmaRgbw) return ledsDmaRgbw->CanShow();
+  if (ledsUart) return ledsUart->CanShow();
+  if (ledsUartRgbw) return ledsUartRgbw->CanShow();
+  if (ledsStandard) return ledsStandard->CanShow();
+  if (ledsStandardRgbw) return ledsStandardRgbw->CanShow();
+  return ledsDotStar && ledsDotStar->CanShow();
+#endif
+}
+
+/**
  * Show LEDs
  */
 void LedManager::ledShow() const {
@@ -703,16 +724,15 @@ void LedManager::initLeds() {
 }
 
 /**
- * Workaround to flush() that is now blocking on ESP32-S3
- * https://github.com/espressif/arduino-esp32/issues/7554
+ * Finishes UART transmission before LED reinitialization on ESP8266 and
+ * classic ESP32 while preserving queued RX bytes. Other targets skip the
+ * flush, which can block on native USB CDC.
  */
 void LedManager::flushSerial() {
-#if CONFIG_IDF_TARGET_ESP32 || defined(ESP8266)
+#if defined(ESP8266)
   Serial.flush();
-#else
-  while (Serial.available()) {
-    Serial.read();
-  }
+#elif CONFIG_IDF_TARGET_ESP32
+  Serial.flush(true);
 #endif
 }
 
