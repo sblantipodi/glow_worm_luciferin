@@ -110,6 +110,9 @@ public:
 
     void ledShow() const;
 
+    /** Returns true when the active strip can start a transfer without waiting for its predecessor. */
+    bool canShow() const;
+
     void setPixelColor(uint16_t index, uint8_t r, uint8_t g, uint8_t b) const;
 
     void setColorMode(int colorModeToUse);

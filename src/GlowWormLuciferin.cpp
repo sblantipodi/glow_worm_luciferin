@@ -20,10 +20,14 @@
 
 #include <FS.h> // this needs to be first, or it all crashes and burns...
 #include "GlowWormLuciferin.h"
+#include "UsbFrameReceiver.h"
 #include "MatterManager.h"
 #if defined(ARDUINO_ARCH_ESP32)
 #include <esp_system.h>
 #endif
+
+// Zero means native USB. Its advertised line coding does not limit USB transfers.
+static uint32_t usbUartBaud = 0;
 
 /**
  * Setup function
@@ -38,6 +42,9 @@ void setup() {
     sbPin = sbPinFromStorage.toInt();
   }
   BootstrapManager::isWifiConfigured();
+#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+  NetManager::loadNetworkPreferences();
+#endif
   LedManager::manageBuiltInLed(0, 240, 255);
 
   firmwareVersion = VERSION;
@@ -52,13 +59,17 @@ void setup() {
 
   int baudRateToUse = Globals::setBaudRateInUse(baudRateInUse);
 
-#if defined(ARDUINO_ARCH_ESP32)
-  // Increase the RX Buffer size allows to send bigger messages via Serial in one chunk, increase performance.
+  // Buffer a full 500-LED frame even while the strip is busy.
+#if defined(ESP8266)
+  Serial.setRxBufferSize(2048);
+#else
   Serial.setRxBufferSize(SERIAL_SIZE_RX);
 #endif
 
   Serial.begin(baudRateToUse);
-  Serial.setTimeout(SERIAL_TIMEOUT);
+#if !defined(ARDUINO_ARCH_ESP32) || !ARDUINO_USB_CDC_ON_BOOT
+  usbUartBaud = baudRateToUse;
+#endif
   Serial.setDebugOutput(false); // switch off kernel messages when using USBCDC
 #if defined(ARDUINO_ARCH_ESP32) && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);
@@ -127,7 +138,11 @@ void setup() {
   }
   else if (!ap.isEmpty() && ap != ERROR && ap.toInt() == 12) {
     bootstrapManager.littleFsInit();
+#if defined(ARDUINO_ARCH_ESP32)
+    if (!NetManager::wifiDisabled()) BootstrapManager::isWifiConfigured();
+#else
     BootstrapManager::isWifiConfigured();
+#endif
     setApState(13);
     ledManager.stateOn = true;
     LedManager::setColorLoop(255, 75, 0);
@@ -139,7 +154,11 @@ void setup() {
   }
   else {
     bootstrapManager.littleFsInit();
+#if defined(ARDUINO_ARCH_ESP32)
+    if (NetManager::wifiDisabled() || BootstrapManager::isWifiConfigured()) {
+#else
     if (BootstrapManager::isWifiConfigured()) {
+#endif
       configureLeds();
     }
   }
@@ -155,10 +174,27 @@ void setup() {
   Serial.print(F("\nMQTT topic in use="));
   Serial.println(netManager.topicInUse);
 
-  // Bootsrap setup() with Wifi and MQTT functions
   blockingMqtt = false;
-  bootstrapManager.bootstrapSetup(NetManager::manageDisconnections, NetManager::manageHardwareButton,
-                                  NetManager::callback, true, manageApRoot);
+  // A saved setup file can still lack Wi-Fi credentials after using Ethernet only.
+  const bool missingSsid = qsid.isEmpty() || (qsid == F("XXX") && (qpass.isEmpty() || qpass == F("XXX")));
+  if (ethd <= 0 && missingSsid) {
+    forceWebServer = true;
+  }
+#if defined(ARDUINO_ARCH_ESP32)
+  if (NetManager::wifiDisabled()) {
+    NetManager::startEthernetOnly();
+  } else
+#endif
+  {
+    bootstrapManager.bootstrapSetup(NetManager::manageDisconnections, NetManager::manageHardwareButton,
+                                    NetManager::callback, true, manageApRoot);
+  }
+#if defined(GLOW_WORM_MATTER) && CONFIG_IDF_TARGET_ESP32C5
+  if (mqttIP.isEmpty()) {
+    // PubSubClient reserves the full packet buffer at boot and accepts a minimum size of one byte.
+    QueueManager::getMqttClient().setBufferSize(1);
+  }
+#endif
 #endif
 
   // Color mode from configuration storage
@@ -236,7 +272,6 @@ void setup() {
   netManager.broadcastUDP.begin(UDP_BROADCAST_PORT);
   Serial.print("Listening on UDP port ");
   Serial.println(UDP_PORT);
-  netManager.prefsData.reserve(200);
   netManager.listenOnHttpGet();
 
 #if defined(ESP8266)
@@ -341,324 +376,289 @@ void setApState(byte state) {
   effect = Effect::solid;
 }
 
+namespace {
+UsbFrameReceiver usbReceiver;
+uint32_t usbLdrCalibrationStart = 0;
+bool usbLdrCalibrationPending = false;
+
 /**
- * Main loop (workhorse)
+ * Applies settings even when video colors have expired. Device commands and
+ * local effects share the same header and must survive a slow transfer.
+ * @param frame validated frame view from the USB receiver
+ * @return true if the strip buffer was prepared for display
+ */
+bool applyUsbFrame(const UsbFrameReceiver::Frame &frame) {
+  const uint8_t *config = frame.config;
+  const uint8_t usbBrightness = config[2];
+  const uint8_t gpio = config[3];
+  const uint8_t baudRate = config[4];
+  const uint8_t whiteTemp = config[5];
+  const uint8_t fireflyEffect = config[6];
+  const uint8_t ldrEn = config[7];
+  const uint8_t ldrTo = config[8];
+  const uint8_t ldrInt = config[9];
+  const uint8_t ldrMn = config[10];
+  const uint8_t ldrAction = config[11];
+  const uint8_t fireflyColorMode = config[12];
+  const uint8_t fireflyColorOrder = config[13];
+  const uint8_t relaySerialPin = config[14] - 10;
+  const uint8_t relayInvPin = config[15];
+  const uint8_t sbSerialPin = config[16] - 10;
+  const uint8_t ldrSerialPin = config[17] - 10;
+  const uint8_t gpioClock = config[18];
+
+  if (!ledManager.led_state) ledManager.led_state = true;
+
+#ifdef TARGET_GLOWWORMLUCIFERINLIGHT
+  if (!relayState) {
+    Globals::turnOnRelay();
+  }
+#endif
+
+  if ((usbBrightness != brightness) && !Globals::isLdrEnabled()) {
+    brightness = usbBrightness;
+  }
+
+  if (gpio != 255 && gpioInUse != gpio) {
+    Globals::setGpio(gpio);
+    ledManager.reinitLEDTriggered = true;
+  }
+
+  if (gpioClock != 255 && gpioClockInUse != gpioClock) {
+    Globals::setGpioClock(gpioClock);
+    ledManager.reinitLEDTriggered = true;
+  }
+
+  if (ldrAction == 2 || ldrAction == 3 || ldrAction == 4) {
+    ldrEnabled = ldrEn == 1;
+    ldrTurnOff = ldrTo == 1;
+    ldrInterval = ldrInt;
+    ldrMin = ldrMn;
+    ledManager.setLdr(ldrEn == 1, ldrTo == 1, ldrInt, ldrMn);
+    // Let the sensor settle while the main loop continues reading USB.
+    usbLdrCalibrationPending = ldrAction == 2 && ldrPin != GPIO_DISABLED;
+    if (usbLdrCalibrationPending) usbLdrCalibrationStart = millis();
+    if (ldrAction == 3) {
+      ldrDivider = LDR_DIVIDER;
+      ledManager.setLdr(-1);
+    }
+  }
+
+  // Pins is set to +10 because null values are zero, so GPIO 0 is 10, GPIO 1 is 11.
+  if (config[14] > 9 && config[16] > 9 && config[17] > 9) {
+    if ((relayPin != relaySerialPin) || (sbPin != sbSerialPin) || (ldrPin != ldrSerialPin) || (relayInvPin ==
+      10 && relInv) || (relayInvPin == 11 && !relInv)) {
+      relayPin = relaySerialPin;
+      sbPin = sbSerialPin;
+      ldrPin = ldrSerialPin;
+      relInv = relayInvPin == 11;
+      ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
+    }
+  }
+  if (ledManager.dynamicLedNum != frame.ledCount) {
+    LedManager::setNumLed(frame.ledCount);
+    ledManager.reinitLEDTriggered = true;
+  }
+
+  if (ledManager.reinitLEDTriggered) {
+    ledManager.reinitLEDTriggered = false;
+    ledManager.initLeds();
+  }
+
+  if (baudRate != 0 && baudRateInUse != baudRate && (baudRate >= 1 && baudRate <= 10)) {
+    Globals::setBaudRate(baudRate);
+    Helpers::safeRestart();
+  }
+
+  if (whiteTemp != 0 && whiteTempInUse != whiteTemp && (whiteTemp >= 20 && whiteTemp <= 110)) {
+    LedManager::setWhiteTemp(whiteTemp);
+  }
+
+  // If MQTT is enabled but using USB cable, effect is 0 and is set via MQTT callback
+  if (fireflyEffect != 0 && ledManager.fireflyEffectInUse != fireflyEffect) {
+    ledManager.fireflyEffectInUse = fireflyEffect;
+    switch (ledManager.fireflyEffectInUse) {
+#ifdef TARGET_GLOWWORMLUCIFERINLIGHT
+    case 1:
+    case 2:
+    case 3:
+    case 4:
+    case 5:
+      if (effect != Effect::GlowWorm) {
+        previousMillisLDR = 0;
+      }
+      effect = Effect::GlowWorm;
+      break;
+#endif
+    case 6:
+      effect = Effect::solid;
+      break;
+    case 7:
+      effect = Effect::fire;
+      break;
+    case 8:
+      effect = Effect::twinkle;
+      break;
+    case 9:
+      effect = Effect::bpm;
+      break;
+    case 10:
+      effect = Effect::rainbow;
+      break;
+    case 11:
+      effect = Effect::slowRainbow;
+      break;
+    case 12:
+      effect = Effect::chase_rainbow;
+      break;
+    case 13:
+      effect = Effect::solid_rainbow;
+      break;
+    case 14:
+      effect = Effect::randomColors;
+      break;
+    case 15:
+      effect = Effect::rainbowColors;
+      break;
+    case 16:
+      effect = Effect::meteor;
+      break;
+    case 17:
+      effect = Effect::colorWaterfall;
+      break;
+    case 18:
+      effect = Effect::randomMarquee;
+      break;
+    case 19:
+      effect = Effect::rainbowMarquee;
+      break;
+    case 20:
+      effect = Effect::pulsing_rainbow;
+      break;
+    case 21:
+      effect = Effect::christmas;
+      break;
+    case 100:
+      ledManager.fireflyEffectInUse = 0;
+      break;
+    }
+  }
+
+  if (fireflyColorMode != 0 && (fireflyColorMode >= 1 && fireflyColorMode <= 5)) {
+    ledManager.setColorModeInit(fireflyColorMode);
+  }
+
+  if (fireflyColorOrder != 0 && (fireflyColorOrder >= 1 && fireflyColorOrder <= 6)) {
+    ledManager.setColorOrderInit(fireflyColorOrder);
+  }
+
+  // Configuration writes and strip initialization can consume the deadline.
+  if (effect == Effect::GlowWorm && !frame.timing.fresh(millis(), usbUartBaud)) return false;
+  const uint8_t *rgb = frame.rgb;
+  uint16_t pixel = 0;
+  if (frame.mapSize == 0) {
+    for (; pixel < frame.ledCount; ++pixel, rgb += 3) {
+      setSerialPixel(pixel, rgb[0], rgb[1], rgb[2]);
+    }
+  } else {
+    for (uint8_t group = 0; group < frame.mapSize; ++group) {
+      uint8_t count = frame.map[2u * group];
+      const uint8_t size = frame.map[2u * group + 1];
+      while (count-- != 0) {
+        for (uint8_t repeat = 0; repeat < size; ++repeat) {
+          setSerialPixel(pixel++, rgb[0], rgb[1], rgb[2]);
+        }
+        rgb += 3;
+      }
+    }
+  }
+  return true;
+}
+
+// Full firmware accepts serial frames only in USB streaming mode.
+// Light firmware also takes its settings and local effect commands over serial.
+bool usbStreamingEnabled() {
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+  return effect == Effect::GlowWorm;
+#else
+  return true;
+#endif
+}
+
+/**
+ * Reads the current serial backlog without waiting for more bytes. Applies
+ * complete frames in order so their settings take effect, then displays the
+ * newest fresh colors in the batch. An idle timeout recovers a truncated
+ * stream, while a separate absolute deadline prevents a slow trickle of
+ * bytes from keeping old colors eligible indefinitely. Full firmware also
+ * drains inactive input so a later USB session cannot replay queued colors.
+ */
+void receiveUsbFrames() {
+  const bool streaming = usbStreamingEnabled();
+  if (!streaming) usbReceiver.reset();
+  else if (breakLoop) return;
+
+  // Read only the bytes already queued at entry, leaving time for network and LED work.
+  uint8_t bytes[128];
+  size_t remaining = Serial.available();
+  if (remaining > SERIAL_SIZE_RX) remaining = SERIAL_SIZE_RX;
+  if (!remaining && !streaming) return;
+  // All these bytes were already waiting. An expensive command or yield()
+  // between reads must not make the next queued frame appear younger.
+  const uint32_t batchMs = millis();
+  bool show = false;
+  UsbFrameReceiver::Timing latest{};
+  using Input = UsbFrameReceiver::Input;
+  auto applyReadyFrames = [&](Input input) {
+    UsbFrameReceiver::Frame frame;
+    while (usbStreamingEnabled() && usbReceiver.next(frame, input)) {
+      show = applyUsbFrame(frame);
+      latest = frame.timing;
+      usbReceiver.consume();
+    }
+  };
+  // Discard only while inactive. Flushing on re-entry could lose the first
+  // valid frame, and Light must always receive its serial effect commands.
+  while (remaining != 0 && usbStreamingEnabled() == streaming) {
+    const size_t requested = remaining < sizeof(bytes) ? remaining : sizeof(bytes);
+    const size_t count = Serial.read(bytes, requested);
+    if (count == 0 || count > requested) break;
+    remaining -= count;
+    if (streaming) {
+      if (!usbReceiver.append(bytes, count, batchMs)) {
+        usbReceiver.reset(); // Allocation failed. Look for a fresh prefix on the next read.
+      }
+      if (remaining != 0) applyReadyFrames(Input::MoreQueued);
+    }
+    yield();
+  }
+  if (!streaming) return;
+  const bool idle = usbReceiver.idle(batchMs) && Serial.available() == 0;
+  applyReadyFrames(idle ? Input::IdleTimeout : Input::EndOfBatch);
+  if (!show) return;
+
+  // A later read or RGB expansion can have used the remaining display time.
+  const uint32_t now = millis();
+  if (effect != Effect::GlowWorm || latest.fresh(now, usbUartBaud)) {
+    ledManager.lastLedUpdate = now;
+    ledManager.ledShow();
+    ++framerateCounterSerial;
+  }
+}
+}
+
+/**
+ * Services connectivity and USB input, then handles deferred LDR calibration and local effects.
  */
 void mainLoop() {
   yield();
   NetManager::checkConnection();
-
-  // GLOW_WORM_LUCIFERIN, serial connection with Firefly Luciferin
-#ifdef TARGET_GLOWWORMLUCIFERINFULL
-  if (effect == Effect::GlowWorm && Serial.peek() != -1) {
-    // Using peek() instead of available() because it's non blocking
-#else
-    if (Serial.peek() != -1) {
-#endif
-
-    // Buffer contains bloated data, it's too big, flush it
-    if (Serial.available() > DROP_THRESHOLD) {
-      while (Serial.available() > 0) Serial.read();
-      return;
-    }
-
-    if (!ledManager.led_state) ledManager.led_state = true;
-
-    int i = 0;
-    yield();
-    int prefixLength = Serial.readBytes((byte*)pre, CONFIG_PREFIX_LENGTH);
-    bool prefixOk = false;
-    if (prefixLength == CONFIG_PREFIX_LENGTH) {
-      if (pre[0] == prefix[0] && pre[1] == prefix[1] && pre[2] == prefix[2] && pre[3] == prefix[3] &&
-        pre[4] == prefix[4] && pre[5] == prefix[5]) {
-        prefixOk = true;
-      }
-    }
-    // Buffer is not aligned, flush it
-    if (!prefixOk) {
-      while (Serial.available() > 0) Serial.read();
-      return;
-    }
-    yield();
-    int configLen = Serial.readBytes((byte*)config, CONFIG_NUM_PARAMS);
-    if (configLen == CONFIG_NUM_PARAMS) {
-      hi = config[i++];
-      lo = config[i++];
-      usbBrightness = config[i++];
-      gpio = config[i++];
-      baudRate = config[i++];
-      whiteTemp = config[i++];
-      fireflyEffect = config[i++];
-      ldrEn = config[i++];
-      ldrTo = config[i++];
-      ldrInt = config[i++];
-      ldrMn = config[i++];
-      ldrAction = config[i++];
-      fireflyColorMode = config[i++];
-      fireflyColorOrder = config[i++];
-      relaySerialPin = config[i++];
-      relayInvPin = config[i++];
-      sbSerialPin = config[i++];
-      ldrSerialPin = config[i++];
-      gpioClock = config[i++];
-      chk = config[i++];
-
-      if (breakLoop ||
-          (chk == (hi ^ lo ^ usbBrightness ^ gpio ^ baudRate ^ whiteTemp ^ fireflyEffect
-          ^ ldrEn ^ ldrTo ^ ldrInt ^ ldrMn ^ ldrAction ^ fireflyColorMode ^ fireflyColorOrder
-          ^ relaySerialPin ^ relayInvPin ^ sbSerialPin ^ ldrSerialPin ^ gpioClock ^ 0x55))) {
-        if (!breakLoop) {
-#ifdef TARGET_GLOWWORMLUCIFERINLIGHT
-          if (!relayState) {
-            Globals::turnOnRelay();
-          }
-#endif
-
-          if ((usbBrightness != brightness) && !Globals::isLdrEnabled()) {
-            brightness = usbBrightness;
-          }
-
-          if (gpio != 255 && gpioInUse != gpio) {
-            Globals::setGpio(gpio);
-            ledManager.reinitLEDTriggered = true;
-          }
-
-          if (gpioClock != 255 && gpioClockInUse != gpioClock) {
-            Globals::setGpioClock(gpioClock);
-            ledManager.reinitLEDTriggered = true;
-          }
-
-          if (ldrAction == 2 || ldrAction == 3 || ldrAction == 4) {
-            ldrEnabled = ldrEn == 1;
-            ldrTurnOff = ldrTo == 1;
-            ldrInterval = ldrInt;
-            ldrMin = ldrMn;
-            ledManager.setLdr(ldrEn == 1, ldrTo == 1, ldrInt, ldrMn);
-            delay(DELAY_500);
-            if (ldrAction == 2 && ldrPin != GPIO_DISABLED) {
-              ldrDivider = ldrValue;
-              ledManager.setLdr(ldrDivider);
-            }
-            else if (ldrAction == 3) {
-              ldrDivider = LDR_DIVIDER;
-              ledManager.setLdr(-1);
-            }
-          }
-
-          // Pins is set to +10 because null values are zero, so GPIO 0 is 10, GPIO 1 is 11.
-          if (relaySerialPin > 9 && sbSerialPin > 9 && ldrSerialPin > 9) {
-            relaySerialPin = relaySerialPin - 10;
-            sbSerialPin = sbSerialPin - 10;
-            ldrSerialPin = ldrSerialPin - 10;
-
-            if ((relayPin != relaySerialPin) || (sbPin != sbSerialPin) || (ldrPin != ldrSerialPin) || (relayInvPin ==
-              10 && relInv) || (relayInvPin == 11 && !relInv)) {
-              relayPin = relaySerialPin;
-              sbPin = sbSerialPin;
-              ldrPin = ldrSerialPin;
-              relInv = relayInvPin == 11;
-              ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
-            }
-          }
-          // Byte is limited to 255, use byte splitting via byte shifting
-          uint16_t numLedFromLuciferin = (hi << 8) | lo;
-
-          if (ledManager.dynamicLedNum != numLedFromLuciferin) {
-            LedManager::setNumLed(numLedFromLuciferin);
-            ledManager.reinitLEDTriggered = true;
-          }
-
-          if (ledManager.reinitLEDTriggered) {
-            ledManager.reinitLEDTriggered = false;
-            ledManager.initLeds();
-            breakLoop = true;
-          }
-
-          if (baudRate != 0 && baudRateInUse != baudRate && (baudRate >= 1 && baudRate <= 10)) {
-            Globals::setBaudRate(baudRate);
-            Helpers::safeRestart();
-          }
-
-          if (whiteTemp != 0 && whiteTempInUse != whiteTemp && (whiteTemp >= 20 && whiteTemp <= 110)) {
-            LedManager::setWhiteTemp(whiteTemp);
-          }
-
-          // If MQTT is enabled but using USB cable, effect is 0 and is set via MQTT callback
-          if (fireflyEffect != 0 && ledManager.fireflyEffectInUse != fireflyEffect) {
-            ledManager.fireflyEffectInUse = fireflyEffect;
-            switch (ledManager.fireflyEffectInUse) {
-#ifdef TARGET_GLOWWORMLUCIFERINLIGHT
-            case 1:
-            case 2:
-            case 3:
-            case 4:
-            case 5:
-              if (effect != Effect::GlowWorm) {
-                previousMillisLDR = 0;
-              }
-              effect = Effect::GlowWorm;
-              break;
-#endif
-            case 6:
-              effect = Effect::solid;
-              break;
-            case 7:
-              effect = Effect::fire;
-              break;
-            case 8:
-              effect = Effect::twinkle;
-              break;
-            case 9:
-              effect = Effect::bpm;
-              break;
-            case 10:
-              effect = Effect::rainbow;
-              break;
-            case 11:
-              effect = Effect::slowRainbow;
-              break;
-            case 12:
-              effect = Effect::chase_rainbow;
-              break;
-            case 13:
-              effect = Effect::solid_rainbow;
-              break;
-            case 14:
-              effect = Effect::randomColors;
-              break;
-            case 15:
-              effect = Effect::rainbowColors;
-              break;
-            case 16:
-              effect = Effect::meteor;
-              break;
-            case 17:
-              effect = Effect::colorWaterfall;
-              break;
-            case 18:
-              effect = Effect::randomMarquee;
-              break;
-            case 19:
-              effect = Effect::rainbowMarquee;
-              break;
-            case 20:
-              effect = Effect::pulsing_rainbow;
-              break;
-            case 21:
-              effect = Effect::christmas;
-              break;
-            case 100:
-              ledManager.fireflyEffectInUse = 0;
-              break;
-            }
-          }
-
-          if (fireflyColorMode != 0 && (fireflyColorMode >= 1 && fireflyColorMode <= 5)) {
-            ledManager.setColorModeInit(fireflyColorMode);
-          }
-
-          if (fireflyColorOrder != 0 && (fireflyColorOrder >= 1 && fireflyColorOrder <= 6)) {
-            ledManager.setColorOrderInit(fireflyColorOrder);
-          }
-
-          // Read RLE (Run-Length Encoding) for compressed transmission
-          byte rleMode = 0;
-          bool rleReceived = false;
-
-          static RleEntry rle[RLE_GRP_MAP_SIZE];
-          static uint8_t numRleEntries = 0;
-          // cumulative tables for O(1)/O(log) RLE lookups, rebuilt whenever rle[] is read
-          static uint16_t rleCumCount[RLE_GRP_MAP_SIZE + 1];
-          static uint16_t rleCumPhys[RLE_GRP_MAP_SIZE + 1];
-
-          if (Serial.readBytes(&rleMode, 1) == 1) {
-            if (rleMode == 1) {
-              if (Serial.readBytes(&numRleEntries, 1) == 1) {
-                if (numRleEntries > RLE_GRP_MAP_SIZE) {
-                  while (Serial.available() > 0) Serial.read();
-                  return;
-                }
-
-                uint16_t rleBytesCount = numRleEntries * 2;
-                if (Serial.readBytes(reinterpret_cast<uint8_t*>(rle), rleBytesCount) == rleBytesCount) {
-                  if (numRleEntries < RLE_GRP_MAP_SIZE) {
-                    memset(&rle[numRleEntries], 0, (RLE_GRP_MAP_SIZE - numRleEntries) * sizeof(RleEntry));
-                  }
-                  // rebuild cumulative tables before the totalPhys validation
-                  rleBuildCumTables(rle, numRleEntries, rleCumCount, rleCumPhys);
-                  rleReceived = true;
-                } else {
-                  while (Serial.available() > 0) Serial.read();
-                  return;
-                }
-              } else {
-                while (Serial.available() > 0) Serial.read();
-                return;
-              }
-            }
-          } else {
-            while (Serial.available() > 0) Serial.read();
-            return;
-          }
-          // RLE reading finished
-
-          // RLE VALIDATION: ensure total physical LEDs match expected count
-          uint16_t totalPhys = rleTotalPhys(rleCumPhys, numRleEntries);
-
-          if (totalPhys != numLedFromLuciferin) {
-            // Invalid RLE map → avoid buffer overflow
-            while (Serial.available() > 0) Serial.read();
-            return;
-          }
-          // --- END RLE VALIDATION ---
-
-          // Color readings
-          uint16_t numColorsToRead = 0;
-          if (rleReceived) {
-            for (uint8_t i = 0; i < numRleEntries; i++) {
-              numColorsToRead += rle[i].count;
-            }
-          } else {
-            numColorsToRead = numLedFromLuciferin;
-          }
-          // Security clamp
-          if (numColorsToRead > numLedFromLuciferin) {
-            numColorsToRead = numLedFromLuciferin;
-          }
-
-          uint16_t physIndex = rleComputePhysOffset(rle, rleCumCount, rleCumPhys, numRleEntries, 0);
-          uint16_t colorIndex = 0;
-
-          while (colorIndex < numColorsToRead) {
-            byte r, g, b;
-              if (Serial.readBytes(&r, 1) != 1) {
-                while (Serial.available() > 0) Serial.read();
-                return;
-              }
-              if (Serial.readBytes(&g, 1) != 1) {
-                while (Serial.available() > 0) Serial.read();
-                return;
-              }
-              if (Serial.readBytes(&b, 1) != 1) {
-                while (Serial.available() > 0) Serial.read();
-                return;
-              }
-              uint8_t groupSize = rleReceived ? rleGetGroupSize(rle, rleCumCount, numRleEntries, colorIndex) : 1;
-              for (uint8_t rep = 0; rep < groupSize; rep++) {
-                if (physIndex >= ledManager.dynamicLedNum) {
-                  break;
-                }
-                setSerialPixel(physIndex++, r, g, b);
-              }
-              colorIndex++;
-            }
-
-          ledManager.lastLedUpdate = millis();
-          framerateCounterSerial++;
-          ledManager.ledShow();
-
-        }
-      }
+  receiveUsbFrames();
+  if (usbLdrCalibrationPending && uint32_t(millis() - usbLdrCalibrationStart) >= DELAY_500) {
+    usbLdrCalibrationPending = false;
+    if (ldrPin != GPIO_DISABLED) {
+      ldrDivider = ldrValue;
+      ledManager.setLdr(ldrDivider);
     }
   }
 

@@ -27,6 +27,64 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #endif
+#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+#include <algorithm>
+#include <esp_mac.h>
+#include <lwip/sockets.h>
+
+bool LuciferinUDP::begin(uint16_t port) {
+  stop();
+  fd = lwip_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) return false;
+
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_port = htons(port);
+  local.sin_addr.s_addr = htonl(INADDR_ANY);
+  const int enabled = 1;
+  lwip_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enabled, sizeof(enabled));
+  if (lwip_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) < 0 ||
+      lwip_bind(fd, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) < 0) {
+    stop();
+    return false;
+  }
+  return true;
+}
+
+void LuciferinUDP::stop() {
+  if (fd >= 0) {
+    lwip_close(fd);
+    fd = -1;
+  }
+}
+
+int LuciferinUDP::readPacket(char *buffer, size_t capacity) {
+  if (fd < 0) return -1;
+  sockaddr_in source{};
+  socklen_t size = sizeof(source);
+  const int count = lwip_recvfrom(fd, buffer, capacity, MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&source), &size);
+  if (count < 0) return -1;
+  sender = IPAddress(source.sin_addr.s_addr);
+  senderPort = ntohs(source.sin_port);
+  return std::min(count, static_cast<int>(capacity));
+}
+
+void LuciferinUDP::sendText(IPAddress destination, uint16_t port, const char *text) {
+  if (fd < 0) return;
+  sockaddr_in remote{};
+  remote.sin_family = AF_INET;
+  remote.sin_port = htons(port);
+  remote.sin_addr.s_addr = static_cast<uint32_t>(destination);
+  // Preserve NetworkUDP's datagram boundaries for long status messages.
+  size_t remaining = strlen(text);
+  do {
+    const size_t len = std::min(remaining, size_t{1460});
+    if (lwip_sendto(fd, text, len, MSG_DONTWAIT, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) < 0) return;
+    text += len;
+    remaining -= len;
+  } while (remaining);
+}
+#endif
 
 static constexpr const char *PING = "PING";
 static constexpr const char *DN = "DN";
@@ -92,79 +150,97 @@ static IPAddress localDiscoveryBroadcast() {
                    localIp[2] | ~subnet[2], localIp[3] | ~subnet[3]);
 }
 
-bool udpFrameReady = false;
-RleEntry rle[RLE_GRP_MAP_SIZE];
-uint8_t numRleEntries = 0;
-bool rleTableValid = false;
-uint16_t cachedRleTotalPhys = 0;
-uint8_t cachedRleFrameNum = 0;
-bool currentFrameValid = false;
-uint8_t lastProcessedChunkNum = 0;
-uint8_t lastChunkFrame = 0;
-// cumulative tables for O(1)/O(log) RLE lookups: rebuilt by rleBuildCumTables() at every site that writes rle[]
-uint16_t rleCumCount[RLE_GRP_MAP_SIZE + 1];
-uint16_t rleCumPhys[RLE_GRP_MAP_SIZE + 1];
+static UdpFrameReceiver udpFrames;
 
 /**
- * Parse UDP packet
+ * Copies a complete UDP frame into the strip buffer and applies its brightness
+ * when LDR control is inactive.
+ * @param frame receiver holding the expanded frame for this callback
+ */
+static void prepareUdpFrame(const UdpFrameReceiver &frame) {
+  if (ledManager.dynamicLedNum != frame.ledCount()) {
+    LedManager::setNumLed(frame.ledCount());
+    ledManager.initLeds();
+  }
+  const bool ldr = Globals::isLdrEnabled();
+  if (!ldr) brightness = frame.brightness();
+  const bool blank = ldr && ldrInterval != 0 && ldrReading && ldrTurnOff;
+  const auto *pixels = frame.pixels();
+  for (uint16_t i = 0; i < frame.ledCount(); ++i) {
+    if (blank) ledManager.setPixelColor(i, 0, 0, 0);
+    else ledManager.setPixelColor(i, pixels[i].r, pixels[i].g, pixels[i].b);
+  }
+}
+
+// DotStar uses synchronous software clocking. Its cost depends on the board.
+static uint32_t dotStarShowUs = 0;
+static uint16_t dotStarLedCount = 0;
+
+/**
+ * Checks whether displaying the older of two fresh frames can fit the remaining
+ * time budget. At 800 kbit/s each RGB pixel takes 30 us and each RGBW pixel
+ * takes 40 us, plus one reset per strip. RLE reduces UDP traffic only.
+ * @param ledCount physical LED count of the newer frame
+ * @param budgetUs time left for the older transfer in microseconds
+ * @return true if the strip is ready and no resize or long transfer is required
+ */
+static bool canShowUdpPair(uint16_t ledCount, uint32_t budgetUs) {
+  if (ledCount != ledManager.dynamicLedNum) return false;
+  uint32_t transferUs;
+  if (colorMode == 5) {
+    if (dotStarLedCount != ledCount || !dotStarShowUs) return false;
+    transferUs = dotStarShowUs;
+  } else {
+    transferUs = colorMode == 1 ? 30u * ledCount + 300u : 40u * ledCount + 80u;
+  }
+  return transferUs <= budgetUs && ledManager.canShow();
+}
+
+/**
+ * Updates stream liveness and FPS only for frames submitted to the strip.
+ * Sample the synchronous DotStar transfer for future pair decisions.
+ */
+static void showUdpFrame() {
+  lastStream = lastUdpMsgReceived = millis();
+  ++framerateCounter;
+  const bool dotStar = colorMode == 5;
+  const uint32_t startUs = dotStar ? micros() : 0;
+  ledManager.ledShow();
+  if (dotStar) {
+    dotStarShowUs = micros() - startUs;
+    dotStarLedCount = ledManager.dynamicLedNum;
+  }
+}
+
+/**
+ * Drains stream packets before processing discovery. A single local clock
+ * measures assembly and preparation, including time spent resizing the strip.
  */
 void NetManager::getUDPStream() {
   yield();
   if (!servingWebPages) {
-    uint8_t packetsProcessed = 0;
-    bool packetLimitReached = false;
-
-    // Drain the UDP queue before showing LEDs. If the sender is faster than ledShow(),
-    // older frames can pile up here; consuming them first lets us keep the latest frame.
-    while (UDP.parsePacket() > 0) {
-      int len = UDP.read(packet, UDP_MAX_BUFFER_SIZE - 1);
-      //Serial.printf("UDP packet size: %d - > Free heap: %d, Max block: %d\n", len, ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
-      if (effect == Effect::GlowWormWifi && len > 20) {
-        packet[len] = '\0';
-        fromUDPStreamToStrip(packet);
-      }
-      packetsProcessed++;
-      if (packetsProcessed >= UDP_MAX_PACKETS_PER_LOOP) {
-        packetLimitReached = true;
-        break;
-      }
+    if (effect != Effect::GlowWormWifi) udpFrames.reset();
+    udpFrames.drain([this](uint16_t &port) -> const char * {
+      int len = UDP.readPacket(packet, sizeof(packet));
+      if (len < 0) return nullptr;
       yield();
-    }
+      port = UDP.remotePort();
+      if (effect != Effect::GlowWormWifi || len >= int(sizeof(packet))) return "";
+      packet[len] = '\0';
+      return packet;
+    }, prepareUdpFrame, showUdpFrame, []() -> uint32_t { return millis(); }, canShowUdpPair);
 
-    // Show only after the queue has been drained. If the packet cap was reached,
-    // we are still behind, so drop this ready frame and continue catching up next loop.
-    if (udpFrameReady && !packetLimitReached) {
-      framerateCounter++;
-      ledManager.ledShow();
-      udpFrameReady = false;
-    } else if (packetLimitReached) {
-      udpFrameReady = false;
-    }
     // If packet received...
-    uint16_t packetSizeBroadcast = broadcastUDP.parsePacket();
-    int lenBroadcast = packetSizeBroadcast > 0 ? broadcastUDP.read(packetBroadcast, UDP_BR_MAX_BUFFER_SIZE - 1) : 0;
+    int lenBroadcast = broadcastUDP.readPacket(packet, UDP_BR_MAX_BUFFER_SIZE - 1);
     if (lenBroadcast < 0) {
       lenBroadcast = 0;
     }
-    packetBroadcast[lenBroadcast] = '\0';
-    char* dn;
-    char* dnStatic;
-    dn = strstr(packetBroadcast, DN);
-    dnStatic = strstr(packetBroadcast, DNStatic);
+    packet[lenBroadcast] = '\0';
+    const char *dn = strstr(packet, DN);
+    const char *dnStatic = strstr(packet, DNStatic);
     if (dn || dnStatic) {
-      // Extract the device name after the prefix, bounds-checked and NUL terminated
       const char *prefix = dnStatic ? DNStatic : DN;
-      size_t off = strlen(prefix);
-      if (off < (size_t)lenBroadcast) {
-        size_t dnLen = (size_t)lenBroadcast - off;
-        if (dnLen >= sizeof(dname)) {
-          dnLen = sizeof(dname) - 1;
-        }
-        memcpy(dname, packetBroadcast + off, dnLen);
-        dname[dnLen] = '\0';
-      } else {
-        dname[0] = '\0';
-      }
+      const char *dname = packet + strlen(prefix);
       if (!remoteIpForUdp.toString().equals(broadcastUDP.remoteIP().toString())
         && ((strcmp(dname, deviceName.c_str()) == 0) || (strcmp(dname, microcontrollerIP.c_str()) == 0))) {
         remoteIpForUdp = broadcastUDP.remoteIP();
@@ -180,21 +256,8 @@ void NetManager::getUDPStream() {
       if (netManager.remoteIpForUdpBroadcast.toString().equals(F("0.0.0.0")) || netManager.remoteIpForUdpBroadcast.
         toString().equals(remoteIpForUdp.toString())) {
 #endif
-        char* p;
-        p = strstr(packetBroadcast, PING);
-        if (p) {
-          // Extract the IP after the PING prefix, bounds-checked and NUL terminated
-          size_t off = strlen(PING);
-          if (off < (size_t)lenBroadcast) {
-            size_t ipLen = (size_t)lenBroadcast - off;
-            if (ipLen >= sizeof(broadCastAddress)) {
-              ipLen = sizeof(broadCastAddress) - 1;
-            }
-            memcpy(broadCastAddress, packetBroadcast + off, ipLen);
-            broadCastAddress[ipLen] = '\0';
-          } else {
-            broadCastAddress[0] = '\0';
-          }
+        if (strstr(packet, PING)) {
+          const char *broadCastAddress = packet + strlen(PING);
           if (!remoteIpForUdpBroadcast.toString().equals(broadCastAddress)) {
             remoteIpForUdpBroadcast.fromString(broadCastAddress);
             Serial.println(F("-> Setting Broadcast IP to use <-"));
@@ -206,228 +269,115 @@ void NetManager::getUDPStream() {
   }
 }
 
-/**
- * Parse a "DPsoftwareGRP,<numLedsPhysical>,<numRleEntries>,<count1>x<size1>,...,<frameNum>" packet
- * and cache the RLE table for use by fromUDPStreamToStrip().
- * @param saveptr strtok_r state, already positioned after "DPsoftwareGRP"
- */
-void NetManager::parseRleGroupMap(char* saveptr) {
-  char delimiters[] = ",";
-  char* ptrAtoi;
-
-  char* ptr = strtok_r(nullptr, delimiters, &saveptr);
-  if (!ptr) { rleTableValid = false; return; }
-  uint16_t numLedsPhysical = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  if (!ptr) { rleTableValid = false; return; }
-  uint8_t entries = strtoul(ptr, &ptrAtoi, 10);
-  if (entries > RLE_GRP_MAP_SIZE) {
-    rleTableValid = false;
-    Serial.println(F("RLE group map too big"));
-    return;
-  }
-
-  for (uint8_t idx = 0; idx < entries; idx++) {
-    ptr = strtok_r(nullptr, delimiters, &saveptr);
-    if (!ptr) { rleTableValid = false; return; }
-    char* xPtr = strchr(ptr, 'x');
-    if (!xPtr) { rleTableValid = false; return; }
-    *xPtr = '\0';
-    rle[idx].count = strtoul(ptr, &ptrAtoi, 10);
-    rle[idx].size = strtoul(xPtr + 1, &ptrAtoi, 10);
-  }
-  // rebuild cumulative tables; totalPhys comes from them
-  rleBuildCumTables(rle, entries, rleCumCount, rleCumPhys);
-  uint16_t totalPhys = rleTotalPhys(rleCumPhys, entries);
-
-  if (totalPhys != numLedsPhysical) {
-    rleTableValid = false;
-    Serial.println(F("RLE group map total physical size mismatch"));
-    return;
-  }
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr); // frameNum
-  if (!ptr) { rleTableValid = false; return; }
-  cachedRleFrameNum = strtoul(ptr, &ptrAtoi, 10);
-
-  numRleEntries = entries;
-  cachedRleTotalPhys = totalPhys;
-  rleTableValid = true;
-}
-
-/**
- * Get data from the stream and send to the strip
- * @param payload stream data
- */
-void NetManager::fromUDPStreamToStrip(char (&payload)[UDP_MAX_BUFFER_SIZE]) {
-  uint32_t myLeds;
-  char delimiters[] = ",";
-  char* ptr;
-  char* saveptr;
-  char* ptrAtoi;
-
-  ptr = strtok_r(payload, delimiters, &saveptr);
-  if (!ptr) return;
-
-  if (strcmp(ptr, "DPsoftwareGRP") == 0) {
-    // A group map belongs to a new frame sequence; do not show a pending older frame.
-    udpFrameReady = false;
-    parseRleGroupMap(saveptr);
-    return;
-  }
-  if (strcmp(ptr, "DPsoftware") != 0) return;
-
-  lastUdpMsgReceived = millis();
-
-  // Header
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint16_t numLedFromLuciferin = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t audioBrightness = strtoul(ptr, &ptrAtoi, 10);
-  if (brightness != audioBrightness && !Globals::isLdrEnabled()) {
-    brightness = audioBrightness;
-  }
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t chunkTot = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t chunkNum = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  uint8_t incomingFrameNum = strtoul(ptr, &ptrAtoi, 10);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr);
-  bool rleInline = (strcmp(ptr, "1") == 0);
-
-  ptr = strtok_r(nullptr, delimiters, &saveptr); // numRleEntries (se inline) oppure primo colore
-
-  if (chunkNum == 0) {
-    // A new frame starts here. Any previous complete-but-not-shown frame is now stale.
-    udpFrameReady = false;
-    if (rleInline) {
-      numRleEntries = strtoul(ptr, &ptrAtoi, 10);
-      if (numRleEntries > RLE_GRP_MAP_SIZE) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map too big"));
-        return;
-      }
-      ptr = strtok_r(nullptr, delimiters, &saveptr);
-
-      uint8_t idx = 0;
-      while (idx < numRleEntries && ptr != nullptr) {
-        char* xPtr = strchr(ptr, 'x');
-        if (!xPtr) break;
-        *xPtr = '\0';
-        rle[idx].count = strtoul(ptr, &ptrAtoi, 10);
-        rle[idx].size = strtoul(xPtr + 1, &ptrAtoi, 10);
-        idx++;
-        ptr = strtok_r(nullptr, delimiters, &saveptr);
-      }
-      if (idx != numRleEntries) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map too short"));
-        return;
-      }
-      // rebuild cumulative tables; totalPhys comes from them
-      rleBuildCumTables(rle, numRleEntries, rleCumCount, rleCumPhys);
-      uint16_t totalPhys = rleTotalPhys(rleCumPhys, numRleEntries);
-      if (totalPhys != numLedFromLuciferin) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map total physical size mismatch"));
-        return;
-      }
-      rleTableValid = true;
-      cachedRleTotalPhys = totalPhys;
-      cachedRleFrameNum = incomingFrameNum;
-    } else {
-      // RLE map received on a separate packet (DPsoftwareGRP)
-      if (!rleTableValid
-          || cachedRleTotalPhys != numLedFromLuciferin
-          || cachedRleFrameNum != incomingFrameNum) {
-        currentFrameValid = false;
-        Serial.println(F("RLE group map not valid"));
-        return;
-      }
-      // ptr punta già al primo colore
-    }
-
-    currentFrameValid = true;
-    lastChunkFrame = incomingFrameNum;
-    lastProcessedChunkNum = 0;
-  }
-  else {
-    if (!currentFrameValid
-        || incomingFrameNum != lastChunkFrame
-        || chunkNum != lastProcessedChunkNum + 1) {
-      currentFrameValid = false;
-      udpFrameReady = false;
-      Serial.println(F("Frame out of order"));
-      return;
-    }
-    lastProcessedChunkNum = chunkNum;
-  }
-
-  // No led fallback
-  if (numLedFromLuciferin == 0) {
-    effect = Effect::solid;
-    currentFrameValid = false;
-    Serial.println(F("No LEDs in frame"));
-    return;
-  }
-
-  // Update LED number
-  if (ledManager.dynamicLedNum != numLedFromLuciferin) {
-    LedManager::setNumLed(numLedFromLuciferin);
-    ledManager.initLeds();
-  }
-
-  // Calculate offset for this chunk (RLE helpers shared with the serial path)
-  uint16_t colorIndex = UDP_CHUNK_SIZE * chunkNum;
-  if (colorIndex >= numLedFromLuciferin) return;
-
-  uint16_t physIndex = rleComputePhysOffset(rle, rleCumCount, rleCumPhys, numRleEntries, colorIndex);
-
-  // Set the colors
-  while (ptr != nullptr) {
-    myLeds = strtoul(ptr, &ptrAtoi, 10);
-
-    uint8_t r = (myLeds >> 16) & 0xFF;
-    uint8_t g = (myLeds >> 8) & 0xFF;
-    uint8_t b = (myLeds >> 0) & 0xFF;
-
-    uint8_t groupSize = rleGetGroupSize(rle, rleCumCount, numRleEntries, colorIndex);
-
-    for (uint8_t rep = 0; rep < groupSize; rep++) {
-      if (physIndex >= ledManager.dynamicLedNum) {
-        break;
-      }
-      if (ldrInterval != 0 && Globals::isLdrEnabled() && ldrReading && ldrTurnOff) {
-        ledManager.setPixelColor(physIndex, 0, 0, 0);
-      }
-      else {
-        ledManager.setPixelColor(physIndex, r, g, b);
-      }
-      physIndex++;
-    }
-
-    colorIndex++;
-    ptr = strtok_r(nullptr, delimiters, &saveptr);
-  }
-
-  // Show after the last chunk has been received
-  if (effect != Effect::solid && chunkNum == chunkTot - 1) {
-    lastStream = millis();
-    // Defer ledShow() to getUDPStream(), after queued packets have been drained.
-    // This keeps latency low when Firefly sends more FPS than the strip can display.
-    udpFrameReady = true;
-    currentFrameValid = false;
-  }
-}
-
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
+
+#if defined(ARDUINO_ARCH_ESP32)
+namespace {
+constexpr char wifiDisabledKey[] = "wifiDisabled";
+bool ethernetOnly = false;
+
+bool isEthernetDeviceSupported(int device) {
+#if CONFIG_IDF_TARGET_ESP32
+  if (device >= 1 && device <= 9) return true;
+#endif
+  return device >= spiStartIdx && device <= spiStartIdx + 2;
+}
+
+void maintainEthernetConnection() {
+  static unsigned long lastWatchdogReset = 0;
+  const unsigned long now = millis();
+  if (now - lastWatchdogReset >= DELAY_500) {
+    lastWatchdogReset = now;
+    esp_task_wdt_reset();
+  }
+
+  static IPAddress lastIp(0, 0, 0, 0);
+  const IPAddress ip = ETH.connected() && ETH.hasIP() ? ETH.localIP() : IPAddress(0, 0, 0, 0);
+  ethConnected = static_cast<uint32_t>(ip) != 0;
+  if (ip != lastIp) {
+    microcontrollerIP = ip.toString();
+    lastIp = ip;
+  }
+
+  static bool servicesStarted = false;
+  if (!servicesStarted) {
+    if (!ethConnected) return;
+    BootstrapManager::initMqttOta(NetManager::callback);
+    servicesStarted = true;
+  }
+  ArduinoOTA.handle();
+  if (!mqttIP.isEmpty()) {
+    static QueueManager queue;
+    queue.queueLoop(NetManager::manageDisconnections, NetManager::manageQueueSubscription,
+                    NetManager::manageHardwareButton);
+  }
+}
+} // namespace
+
+void NetManager::loadNetworkPreferences() {
+  const JsonDocument settings = BootstrapManager::readLittleFS(F("setup.json"));
+  const int device = settings[F("ethd")].as<int>();
+  ethernetOnly = settings[wifiDisabledKey] == true && isEthernetDeviceSupported(device);
+  if (!ethernetOnly || !WifiManager::isWifiConfigured()) return;
+
+  // Use the saved network configuration even if the build has default Wi-Fi credentials.
+  ethd = device;
+  if (ethd == spiStartIdx) {
+    mosi = settings[F("mosi")].as<int8_t>();
+    miso = settings[F("miso")].as<int8_t>();
+    sclk = settings[F("sclk")].as<int8_t>();
+    cs = settings[F("cs")].as<int8_t>();
+  }
+  deviceName = Helpers::getValue(settings[F("deviceName")]).substring(0, DEVICE_NAME_MAX_LEN);
+  microcontrollerIP = Helpers::getValue(settings[F("microcontrollerIP")]);
+  qsid = Helpers::getValue(settings[F("qsid")]);
+  qpass = Helpers::getValue(settings[F("qpass")]);
+  mqttIP = Helpers::getValue(settings[F("mqttIP")]);
+  mqttPort = Helpers::getValue(settings[F("mqttPort")]);
+  mqttuser = Helpers::getValue(settings[F("mqttuser")]);
+  mqttpass = Helpers::getValue(settings[F("mqttpass")]);
+  additionalParam = Helpers::getValue(settings[F("additionalParam")]);
+  const String savedOtaPassword = Helpers::getValue(settings[F("OTApass")]);
+  if (!savedOtaPassword.isEmpty()) OTApass = savedOtaPassword;
+}
+
+bool NetManager::wifiDisabled() {
+  return ethernetOnly;
+}
+
+void NetManager::startEthernetOnly() {
+  WiFi.mode(WIFI_OFF);
+
+  // Preserve the device identifier used by Firefly even with the Wi-Fi radio off.
+  uint8_t mac[6];
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+    char address[18];
+    snprintf(address, sizeof(address), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    MAC = address;
+  }
+
+  Network.onEvent([](arduino_event_id_t) { ETH.setHostname(deviceName.c_str()); }, ARDUINO_EVENT_ETH_START);
+  EthManager::connectToEthernet(ethd, mosi, miso, sclk, cs);
+  IPAddress ip;
+  dhcpInUse = !ip.fromString(microcontrollerIP) || ip.type() != IPv4 || static_cast<uint32_t>(ip) == 0;
+  if (!dhcpInUse) {
+    IPAddress gateway, subnet, dns;
+    gateway.fromString(IP_GATEWAY);
+    subnet.fromString(IP_SUBNET);
+    dns.fromString(IP_DNS);
+    ETH.config(ip, gateway, subnet, dns);
+  }
+
+  isConfigFileOk = true;
+  esp_task_wdt_config_t watchdog = {.timeout_ms = 3000, .trigger_panic = true};
+  esp_task_wdt_init(&watchdog);
+  esp_task_wdt_add(nullptr);
+#if CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
+  Serial.setTxTimeoutMs(0);
+#endif
+}
+#endif
 
 /**
  * MANAGE WIFI AND MQTT DISCONNECTION
@@ -533,13 +483,25 @@ void NetManager::swapTopicSubscribe() {
 }
 
 /**
- * List on HTTP GET
+ * Registers HTTP GET endpoints, including the cumulative UDP streaming counters.
  */
 void NetManager::listenOnHttpGet() {
   server.on(F("/"), []() {
     stopUDP();
-    server.send(200, F("text/html"), settingsPage);
+    server.send_P(200, PSTR("text/html"), settingsPage, sizeof(settingsPage) - 1);
     startUDP();
+  });
+  // Cumulative since boot. Reading the counters leaves the stream socket open.
+  server.on(F("/udpStats"), []() {
+    const auto &s = udpFrames.stats;
+    char data[224];
+    snprintf(data, sizeof(data),
+             "{\"packets\":%lu,\"received\":%lu,\"shown\":%lu,\"dropped\":%lu,"
+             "\"incomplete\":%lu,\"rejectedPackets\":%lu,\"limitHits\":%lu,\"expired\":%lu}",
+             (unsigned long)s.packets, (unsigned long)s.received, (unsigned long)s.shown,
+             (unsigned long)s.dropped, (unsigned long)s.incomplete,
+             (unsigned long)s.rejectedPackets, (unsigned long)s.limitHits, (unsigned long)s.expired);
+    server.send(200, F("application/json"), data);
   });
   server.on(F("/prefs"), [this]() {
     // All fields are bounded (ffeffect clamped to FFEFFECT_MAX_LEN at every write site),
@@ -631,7 +593,7 @@ void NetManager::listenOnHttpGet() {
   });
   server.on(F("/setldr"), []() {
     stopUDP();
-    server.send(200, F("text/html"), setLdrPage);
+    server.send_P(200, PSTR("text/html"), setLdrPage, sizeof(setLdrPage) - 1);
     startUDP();
   });
   server.on(F("/setAutoSave"), []() {
@@ -689,18 +651,20 @@ void NetManager::listenOnHttpGet() {
 void NetManager::manageAPSetting(bool isSettingRoot) {
   if (isSettingRoot) {
     server.on(F("/"), []() {
-      server.send(200, F("text/html"), setSettingsPageOffline);
+      server.send_P(200, PSTR("text/html"), setSettingsPageOffline, sizeof(setSettingsPageOffline) - 1);
     });
   }
   else {
     server.on(F("/setsettings"), []() {
       stopUDP();
-      server.send(200, F("text/html"), setSettingsPage);
+      server.send_P(200, PSTR("text/html"), setSettingsPage, sizeof(setSettingsPage) - 1);
       startUDP();
     });
   }
-  server.on(F("/getsettings"), [this]() {
+  server.on(F("/getsettings"), []() {
     stopUDP();
+    String prefsData;
+    prefsData.reserve(200);
     prefsData = F("{\"deviceName\":\"");
     prefsData += deviceName;
     prefsData += F("\",\"dhcp\":\"");
@@ -711,7 +675,16 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
     prefsData += dhcpInUse;
     prefsData += F("\",\"ethd\":\"");
     prefsData += ethd;
-    prefsData += F("\",\"mqttuser\":\"");
+    prefsData += F("\"");
+#if defined(ARDUINO_ARCH_ESP32)
+    prefsData += wifiDisabled() ? F(",\"wifiDisabled\":true") : F(",\"wifiDisabled\":false");
+#if CONFIG_IDF_TARGET_ESP32
+    prefsData += F(",\"ethRmii\":true");
+#else
+    prefsData += F(",\"ethRmii\":false");
+#endif
+#endif
+    prefsData += F(",\"mqttuser\":\"");
     prefsData += mqttuser;
     prefsData += F("\",\"mqttIp\":\"");
     prefsData += mqttIP;
@@ -763,7 +736,10 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
   });
   server.on(F("/setting"), []() {
     stopUDP();
-    httpCallback(processFirmwareConfigWithReboot);
+    bootstrapManager.jsonDoc.clear();
+    String payload = server.arg(F("payload"));
+    bootstrapManager.parseHttpMsg(payload, payload.length());
+    if (!processFirmwareConfigWithReboot()) startUDP();
   });
 }
 
@@ -815,15 +791,13 @@ void NetManager::setLeds(JsonDocument &command) {
 #elif defined(ARDUINO_ARCH_ESP32)
     if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
 #endif
-      netManager.broadcastUDP.beginPacket(netManager.remoteIpForUdp, UDP_BROADCAST_PORT);
       if (requestedEffect == F("GlowWorm") || requestedEffect == F("GlowWormWifi")) {
-        netManager.broadcastUDP.print(ffeffect.c_str());
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, ffeffect.c_str());
       }
       else {
-        netManager.broadcastUDP.print(netManager.STOP_FF);
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, F("{\"state\":\"ON\",\"startStopInstances\":\"STOP\"}"));
         framerate = framerateCounter = 0;
       }
-      netManager.broadcastUDP.endPacket();
     }
   }
 }
@@ -832,6 +806,7 @@ void NetManager::setLeds(JsonDocument &command) {
  * Stop UDP broadcast while serving pages
  */
 void NetManager::stopUDP() {
+  udpFrames.reset();
   netManager.UDP.stop();
   netManager.servingWebPages = true;
   delay(10);
@@ -1001,17 +976,20 @@ bool NetManager::processFirmwareConfigWithReboot() {
     doc[F("ethd")] = bootstrapManager.jsonDoc[F("ethd")].isNull() ? String(ethd) : setEthd;
 
 #if defined(ARDUINO_ARCH_ESP32)
-    if (bootstrapManager.jsonDoc[F("ethd")].isNull() && ethd == 100) {
-      doc[F("mosi")] = mosi;
-      doc[F("miso")] = miso;
-      doc[F("sclk")] = sclk;
-      doc[F("cs")] = cs;
+    const int device = doc[F("ethd")].as<int>();
+    if (device > 0 && !isEthernetDeviceSupported(device)) {
+      server.sendHeader(F("Access-Control-Allow-Origin"), "*");
+      server.send(400, F("text/plain"), F("Error: unsupported Ethernet device."));
+      return false;
     }
-    else if (!bootstrapManager.jsonDoc[F("ethd")].isNull()) {
-      doc[F("mosi")] = bootstrapManager.jsonDoc[F("mosi")];
-      doc[F("miso")] = bootstrapManager.jsonDoc[F("miso")];
-      doc[F("sclk")] = bootstrapManager.jsonDoc[F("sclk")];
-      doc[F("cs")] = bootstrapManager.jsonDoc[F("cs")];
+    const JsonVariantConst disableWifi = bootstrapManager.jsonDoc[wifiDisabledKey];
+    doc[wifiDisabledKey] = device > 0 && (disableWifi | wifiDisabled());
+    if (device == spiStartIdx) {
+      const auto &request = bootstrapManager.jsonDoc;
+      doc[F("mosi")] = request[F("mosi")].isNull() ? mosi : request[F("mosi")].as<int>();
+      doc[F("miso")] = request[F("miso")].isNull() ? miso : request[F("miso")].as<int>();
+      doc[F("sclk")] = request[F("sclk")].isNull() ? sclk : request[F("sclk")].as<int>();
+      doc[F("cs")] = request[F("cs")].isNull() ? cs : request[F("cs")].as<int>();
     }
 #endif
 
@@ -1037,30 +1015,25 @@ bool NetManager::processFirmwareConfigWithReboot() {
     doc[F("additionalParam")] = !bootstrapManager.jsonDoc[F("additionalParam")].isNull()
                                   ? additionalParam
                                   : String(gpioInUse);
-    content = F("Success: rebooting the microcontroller using your credentials.");
-    statusCode = 200;
   }
   else {
-    content = F("Error: missing required fields.");
-    statusCode = 404;
-    Serial.println(F("Sending 404"));
+    server.sendHeader(F("Access-Control-Allow-Origin"), "*");
+    server.send(404, F("text/plain"), F("Error: missing required fields."));
+    return false;
   }
-  delay(DELAY_200);
+
+  // Keep the previous network configuration if the new one cannot be written.
+  File jsonFile = LittleFS.open("/setup.tmp", FILE_WRITE);
+  const bool written = jsonFile && !doc.overflowed() && serializeJson(doc, jsonFile) == measureJson(doc);
+  jsonFile.close();
   server.sendHeader(F("Access-Control-Allow-Origin"), "*");
-  server.send(statusCode, F("text/plain"), content);
+  if (!written || !LittleFS.rename("/setup.tmp", "/setup.json")) {
+    LittleFS.remove("/setup.tmp");
+    server.send(500, F("text/plain"), F("Error: could not save network settings."));
+    return false;
+  }
+  server.send(200, F("text/plain"), F("Success: rebooting the microcontroller using your credentials."));
   delay(DELAY_200);
-  // Write to LittleFS
-  Serial.println(F("Saving setup.json"));
-  File jsonFile = LittleFS.open("/setup.json", FILE_WRITE);
-  if (!jsonFile) {
-    Serial.println(F("Failed to open [setup.json] file for writing"));
-  }
-  else {
-    serializeJsonPretty(doc, Serial);
-    serializeJson(doc, jsonFile);
-    jsonFile.close();
-    Serial.println(F("[setup.json] written correctly"));
-  }
   if (!bootstrapManager.jsonDoc[F("lednum")].isNull()) {
     delay(DELAY_200);
     Serial.println(F("Saving lednum"));
@@ -1343,9 +1316,7 @@ void NetManager::sendStatus() {
 #elif defined(ARDUINO_ARCH_ESP32)
       if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
 #endif
-        netManager.broadcastUDP.beginPacket(netManager.remoteIpForUdp, UDP_BROADCAST_PORT);
-        netManager.broadcastUDP.print(jsonStatus);
-        netManager.broadcastUDP.endPacket();
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, jsonStatus);
       }
     }
   }
@@ -1413,9 +1384,7 @@ void NetManager::sendStatus() {
         destination = localDiscoveryBroadcast();
       }
       if (destination.toString() != F("0.0.0.0")) {
-        netManager.broadcastUDP.beginPacket(destination, UDP_BROADCAST_PORT);
-        netManager.broadcastUDP.print(payload);
-        netManager.broadcastUDP.endPacket();
+        netManager.broadcastUDP.sendText(destination, UDP_BROADCAST_PORT, payload);
       }
     }
   }
@@ -1496,9 +1465,7 @@ bool NetManager::processUpdate() {
 #elif defined(ARDUINO_ARCH_ESP32)
             if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
 #endif
-              netManager.broadcastUDP.beginPacket(netManager.remoteIpForUdp, UDP_BROADCAST_PORT);
-              netManager.broadcastUDP.print(deviceName.c_str());
-              netManager.broadcastUDP.endPacket();
+              netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, deviceName.c_str());
             }
           }
         }
@@ -1620,8 +1587,14 @@ void NetManager::executeMqttSwap(const String& customtopic) {
  */
 void NetManager::checkConnection() {
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
-  // Bootsrap loop() with Wifi, MQTT and OTA functions
-  bootstrapManager.bootstrapLoop(manageDisconnections, manageQueueSubscription, manageHardwareButton);
+#if defined(ARDUINO_ARCH_ESP32)
+  if (wifiDisabled()) {
+    maintainEthernetConnection();
+  } else
+#endif
+  {
+    bootstrapManager.bootstrapLoop(manageDisconnections, manageQueueSubscription, manageHardwareButton);
+  }
   server.handleClient();
   currentMillisCheckConn = millis();
   if (currentMillisCheckConn - prevMillisCheckConn1 > 1000) {

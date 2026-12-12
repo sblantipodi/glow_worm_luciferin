@@ -22,10 +22,12 @@
 
 #include <FS.h>
 #include <Arduino.h>
+#include <ETH.h>
 #include <Matter.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <app/server/Server.h>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <mdns.h>
 #include <platform/PlatformManager.h>
@@ -70,7 +72,7 @@ LightState reported{};
 bool publishing = false;
 
 // Matter sets the shared mDNS responder's primary hostname when it publishes its services.
-// Keep the configured Glow Worm name reachable at the current Wi-Fi IPv4 address as well.
+// Keep the configured Glow Worm name reachable at the selected interface's IPv4 address.
 void updateMdnsAlias() {
   static unsigned long lastCheck = 0;
   const unsigned long now = millis();
@@ -78,7 +80,9 @@ void updateMdnsAlias() {
   lastCheck = now;
 
   static uint32_t publishedIp = 0;
-  const uint32_t ip = WiFi.status() == WL_CONNECTED ? uint32_t(WiFi.localIP()) : 0;
+  const uint32_t ip = NetManager::wifiDisabled()
+                      ? (ETH.connected() && ETH.hasIP() ? uint32_t(ETH.localIP()) : 0)
+                      : (WiFi.status() == WL_CONNECTED ? uint32_t(WiFi.localIP()) : 0);
   const char *name = deviceName.c_str();
   if (!ip) {
     if (publishedIp && mdns_delegate_hostname_remove(name) == ESP_OK) publishedIp = 0;
@@ -262,9 +266,9 @@ void requestPairingReset() {
   server.send(202, F("application/json"), F("{\"status\":\"resetting\"}"));
 }
 
-bool startMatter() {
-  // Commission over the already-connected Wi-Fi network to keep BLE off during streaming.
-  if (!Matter.selectNetwork(MATTER_NETWORK_WIFI, true) || !configurePairing()) {
+bool startMatter(matterNetwork_t network) {
+  // Commission over the connected IP network to keep BLE off during streaming.
+  if (!Matter.selectNetwork(network, true) || !configurePairing()) {
     return false;
   }
   Matter.setVendorName(AUTHOR);
@@ -306,6 +310,14 @@ bool startMatter() {
     }
     return true;
   });
+  if (network == MATTER_NETWORK_ETHERNET) {
+    // CHIP can initialize the Wi-Fi driver before applying the Ethernet selection.
+    // Clear the driver's cached AP without joining it. Glow Worm retains its saved credentials.
+    WiFi.persistent(true);
+    const bool cleared = WiFi.STA.begin(false) && WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    if (!cleared) return false;
+  }
   Matter.begin();
   return Matter.isStackStarted();
 }
@@ -377,19 +389,21 @@ void MatterManager::loop() {
   static bool startAttempted = false;
   static bool started = false;
   if (!startAttempted) {
-    if (WiFi.status() != WL_CONNECTED) {
+    const bool ethernet = NetManager::wifiDisabled();
+    if (ethernet ? !ETH.connected() : WiFi.status() != WL_CONNECTED) {
       return;
     }
+    NetworkInterface &interface = ethernet ? static_cast<NetworkInterface &>(ETH) : WiFi.STA;
     if (!ipv6Requested) {
-      ipv6Requested = WiFi.STA.enableIPv6();
+      ipv6Requested = interface.enableIPv6();
     }
-    if (!WiFi.STA.hasLinkLocalIPv6()) {
+    if (!interface.hasLinkLocalIPv6()) {
       return;
     }
     startAttempted = true;
-    started = startMatter();
+    started = startMatter(ethernet ? MATTER_NETWORK_ETHERNET : MATTER_NETWORK_WIFI);
     if (!started) {
-      Serial.println(F("Matter over Wi-Fi could not start"));
+      Serial.println(ethernet ? F("Matter over Ethernet could not start") : F("Matter over Wi-Fi could not start"));
     }
   }
   if (!started) {
