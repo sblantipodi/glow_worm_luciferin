@@ -153,9 +153,10 @@ static IPAddress localDiscoveryBroadcast() {
 static UdpFrameReceiver udpFrames;
 
 /**
- * Copies a complete UDP frame into the strip buffer and applies its brightness
- * when LDR control is inactive.
- * @param frame receiver holding the expanded frame for this callback
+ * Resizes the strip if needed and copies a complete GlowStream frame into it.
+ * Applies the frame brightness when LDR control is inactive and blanks the
+ * strip during sensor readings if the configured LDR mode requires it.
+ * @param frame receiver holding the physical RGB pixels for this callback
  */
 static void prepareUdpFrame(const UdpFrameReceiver &frame) {
   if (ledManager.dynamicLedNum != frame.ledCount()) {
@@ -179,7 +180,7 @@ static uint16_t dotStarLedCount = 0;
 /**
  * Checks whether displaying the older of two fresh frames can fit the remaining
  * time budget. At 800 kbit/s each RGB pixel takes 30 us and each RGBW pixel
- * takes 40 us, plus one reset per strip. RLE reduces UDP traffic only.
+ * takes 40 us, plus one reset per strip. Grouped LEDs still use one slot each.
  * @param ledCount physical LED count of the newer frame
  * @param budgetUs time left for the older transfer in microseconds
  * @return true if the strip is ready and no resize or long transfer is required
@@ -213,20 +214,22 @@ static void showUdpFrame() {
 }
 
 /**
- * Drains stream packets before processing discovery. A single local clock
- * measures assembly and preparation, including time spent resizing the strip.
+ * Drains GlowStream datagrams before processing text discovery messages.
+ * Preserves the exact UDP length even when a color contains zero bytes.
+ * Oversized or inactive stream packets are rejected. Only complete, fresh
+ * frames reach the strip, with resize and preparation included in their age.
  */
 void NetManager::getUDPStream() {
   yield();
   if (!servingWebPages) {
     if (effect != Effect::GlowWormWifi) udpFrames.reset();
-    udpFrames.drain([this](uint16_t &port) -> const char * {
-      int len = UDP.readPacket(packet, sizeof(packet));
+    udpFrames.drain([this](uint16_t &port, size_t &length) -> const char * {
+      // Read one byte beyond the maximum valid datagram to detect truncation.
+      const int len = UDP.readPacket(packet, sizeof(packet));
       if (len < 0) return nullptr;
       yield();
       port = UDP.remotePort();
-      if (effect != Effect::GlowWormWifi || len >= int(sizeof(packet))) return "";
-      packet[len] = '\0';
+      length = effect == Effect::GlowWormWifi ? size_t(len) : 0;
       return packet;
     }, prepareUdpFrame, showUdpFrame, []() -> uint32_t { return millis(); }, canShowUdpPair);
 
