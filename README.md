@@ -191,7 +191,7 @@ Control your lighting through Alexa, Google Home, Apple Home, Smarthings and oth
   <a href="https://github.com/sblantipodi/firefly_luciferin/wiki/Lossless-compression-and-overlay"><img alt="GlowStream" src="https://raw.githubusercontent.com/sblantipodi/firefly_luciferin/master/data/img/gs1.png"></a>
 </p>
 
-[**Luciferin’s rendering pipeline**](https://github.com/sblantipodi/firefly_luciferin/wiki/Color-Grading-(Hue-Saturation-and-Lightness-tuning)) is built for precision, visual fidelity, and **full HDR support**. Floating-point processing delivers smoother gradients, minimizes rounding artifacts, and keeps color transformations consistent from capture to LED.
+[**Luciferin’s rendering pipeline**](https://github.com/sblantipodi/firefly_luciferin/wiki/Color-Grading-(Hue-Saturation-and-Lightness-tuning)) is built for precision, visual fidelity, and **full HDR support**. Luciferin combines floating-point processing, spatial dithering, and other custom techniques to smooth gradients, reduce rounding artifacts, and preserve color fidelity from screen capture to LED output.
 
 Once colors are computed, **GlowStream**, Luciferin's streaming protocol, carries them to your LEDs as fast as possible, keeping **latency low**, **frame pacing steady**, and **frame rates high**.
 
@@ -248,11 +248,10 @@ guide**](https://github.com/sblantipodi/firefly_luciferin/wiki/Luciferin-update-
 This is a question that comes up often online, so here is a clear answer. **WLED is an excellent firmware**, backed by a great community.  
 It is designed as a **universal LED controller**, with hundreds of features that go well beyond dynamic ambient lighting.
 
-Luciferin takes the opposite approach: **Glow Worm does one thing, and does it in a tailor-made way**. This allows Luciferin to:
+Luciferin takes a different approach: **Glow Worm does one thing, and does it in a tailor-made way**. This allows Luciferin to:
 
-- **evolve the protocol freely**, without the constraints of a large installed base that has nothing to do with ambient lighting, whenever security, speed, or new technologies call for it.
+- **evolve the protocol and adopt new hardware freely** whenever security, speed, or new technologies call for it, because it only has to serve one use case.
 - **optimize the protocol and the streaming pipeline** specifically for ambient lighting.
-- **quickly adopt new hardware** and new networking and security features.
 - offer a **one-click Web Installer** and **automatic updates**.
 
 Glow Worm runs on the same hardware as WLED, so **there is no need to buy anything new**: if you already have a compatible controller, you can flash Glow Worm on it in a few clicks with the [**Web Installer**](https://sblantipodi.github.io/glow_worm_luciferin/). See the [**compatible hardware**](https://github.com/sblantipodi/firefly_luciferin/wiki/Compatible-Hardware) list for details.

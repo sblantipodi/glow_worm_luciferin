@@ -25,6 +25,10 @@
 #include "I2sParallelLedDriver.h"
 namespace ParallelLedDriver = I2sParallelLedDriver;
 constexpr char parallelDriverName[] = "I2S";
+#elif defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED)
+#include "LcdParallelLedDriver.h"
+namespace ParallelLedDriver = LcdParallelLedDriver;
+constexpr char parallelDriverName[] = "LCD_CAM";
 #elif defined(LUCIFERIN_PARLIO_SUPPORTED)
 #include "ParlioLedDriver.h"
 namespace ParallelLedDriver = ParlioLedDriver;
@@ -718,9 +722,10 @@ void LedManager::initEsp32Rgbw() {
 
 /**
  * Releases the old output before checking ownership of the requested GPIOs.
- * Selects I2S on classic ESP32 or PARLIO on C5, C6 and S31 for valid parallel
- * layouts. Records active output pins for settings readback. Uses RMT for one
- * output or on setup failure. DotStar uses its clock pin.
+ * Selects I2S on classic ESP32, LCD_CAM on S3 or PARLIO on C5, C6 and S31
+ * for valid parallel layouts. Records active pins for settings readback.
+ * Uses RMT for a single output or on setup failure. DotStar keeps its clock pin.
+ * Aborts initialization if the previous output cannot be released safely.
  */
 void LedManager::initLeds() {
 #if defined(ARDUINO_ARCH_ESP32)

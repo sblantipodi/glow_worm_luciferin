@@ -25,10 +25,12 @@
 #define LUCIFERIN_PARLIO_SUPPORTED
 #elif CONFIG_IDF_TARGET_ESP32
 #define LUCIFERIN_I2S_PARALLEL_SUPPORTED
+#elif CONFIG_IDF_TARGET_ESP32S3
+#define LUCIFERIN_LCD_PARALLEL_SUPPORTED
 #endif
 #endif
 
-#if defined(LUCIFERIN_PARLIO_SUPPORTED) || defined(LUCIFERIN_I2S_PARALLEL_SUPPORTED)
+#if defined(LUCIFERIN_PARLIO_SUPPORTED) || defined(LUCIFERIN_I2S_PARALLEL_SUPPORTED) || defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED)
 #define LUCIFERIN_PARALLEL_LED_SUPPORTED
 #endif
 
@@ -78,7 +80,7 @@ struct LedSegments {
 #endif
 
   /**
-   * Includes the current LED outputs among the candidate GPIOs on the settings page.
+   * Includes current LED outputs and excludes native USB pins when S3 uses USB CDC.
    * valid() checks the Ethernet configuration submitted with the segments.
    * @param pin requested data GPIO
    * @return true for an output free of known board and auxiliary pin conflicts

@@ -320,7 +320,7 @@ void maintainEthernetConnection() {
 } // namespace
 
 /**
- * Loads saved LED outputs before strip initialization and applies Ethernet-only
+ * Loads saved segment layouts before strip initialization and applies Ethernet-only
  * preferences when the configured adapter and network settings are available.
  */
 void NetManager::loadNetworkPreferences() {
@@ -980,7 +980,7 @@ void NetManager::fromMqttStreamToStrip(char* payload) {
 /**
  * Validates LED segments against the proposed network settings, replaces
  * setup.json and schedules a reboot.
- * Older clients can omit the segment array to preserve the saved layout.
+ * The segment array is optional so clients with single-strip controls preserve saved layouts.
  * @return false with an HTTP error on invalid settings or a failed write
  */
 bool NetManager::processFirmwareConfigWithReboot() {
