@@ -20,13 +20,14 @@
 
 #include "LedSegments.h"
 
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
 #include "Globals.h"
 #include <driver/gpio.h>
 #include <esp32-hal-periman.h>
 #include <esp_private/esp_gpio_reserve.h>
 
 LedSegments LedSegments::configured;
+uint64_t LedSegments::activePins = 0;
 
 namespace {
 constexpr uint8_t rgbMode = 1;
@@ -42,18 +43,45 @@ bool isLedOutput(int gpio) {
 }
 
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
+#if CONFIG_IDF_TARGET_ESP32
 /**
- * Checks SPI Ethernet pins even before the network stack takes ownership.
- * @param gpio proposed second data output
- * @return true if the configured Ethernet controller needs this GPIO
+ * Checks the fixed ESP32 RMII signals and the profile-specific PHY wiring.
+ * @param gpio candidate LED data pin
+ * @param profile supported RMII board configuration
+ * @return true if the MAC or PHY uses the pin
  */
-bool usedByEthernet(uint8_t gpio) {
-  if (ethd < spiStartIdx) return false;
-  if (ethd == spiStartIdx) return gpio == mosi || gpio == miso || gpio == sclk || gpio == cs;
-  constexpr int spiPresetCount = 2;
-  const int preset = ethd - spiStartIdx - 1;
-  if (preset >= spiPresetCount) return false;
-  const auto &pins = ethernetDevicesSpi[preset];
+bool usedByRmii(int gpio, const ethernet_config &profile) {
+  if (gpio == ETH_RMII_TX_EN || gpio == ETH_RMII_TX0 || gpio == ETH_RMII_TX1 ||
+      gpio == ETH_RMII_RX0 || gpio == ETH_RMII_RX1_EN || gpio == ETH_RMII_CRS_DV) return true;
+  if (gpio == profile.mdc || gpio == profile.mdio || gpio == profile.power) return true;
+  switch (profile.clk_mode) {
+    case ETH_CLOCK_GPIO16_OUT: return gpio == GPIO_NUM_16;
+    case ETH_CLOCK_GPIO17_OUT: return gpio == GPIO_NUM_17;
+    case ETH_CLOCK_GPIO0_IN:
+    case ETH_CLOCK_GPIO0_OUT: return gpio == GPIO_NUM_0;
+  }
+  return false;
+}
+#endif
+
+/**
+ * Checks Ethernet wiring before the network stack takes ownership of the pins.
+ * @param gpio candidate LED data pin
+ * @param settings network settings being saved, or null for the active configuration
+ * @return true if the selected Ethernet controller needs this GPIO
+ */
+bool usedByEthernet(int gpio, JsonObjectConst settings) {
+  const int device = settings.isNull() ? ethd : settings["ethd"].as<int>();
+  if (!NetManager::isEthernetDeviceSupported(device)) return false;
+#if CONFIG_IDF_TARGET_ESP32
+  if (device < spiStartIdx) return usedByRmii(gpio, ethernetDevices[device]);
+#endif
+  if (device == spiStartIdx) {
+    if (settings.isNull()) return gpio == mosi || gpio == miso || gpio == sclk || gpio == cs;
+    return gpio == settings["mosi"].as<int>() || gpio == settings["miso"].as<int>() ||
+           gpio == settings["sclk"].as<int>() || gpio == settings["cs"].as<int>();
+  }
+  const auto &pins = ethernetDevicesSpi[device - spiStartIdx - 1];
   return gpio == pins.mosi_pin || gpio == pins.miso_pin || gpio == pins.sclk_sck_pin || gpio == pins.cs_pin;
 }
 #endif
@@ -88,27 +116,41 @@ void LedSegments::write(JsonDocument &settings) const {
   }
 }
 
+#if CONFIG_IDF_TARGET_ESP32 && defined(TARGET_GLOWWORMLUCIFERINFULL)
+void LedSegments::writeRmiiPins(JsonArray profiles) {
+  profiles.add<JsonArray>(); // Device zero disables Ethernet.
+  for (int device = 1; device < spiStartIdx && NetManager::isEthernetDeviceSupported(device); ++device) {
+    JsonArray pins = profiles.add<JsonArray>();
+    for (int pin = 0; pin < SOC_GPIO_PIN_COUNT; ++pin) {
+      if (usedByRmii(pin, ethernetDevices[device])) pins.add(pin);
+    }
+  }
+}
+#endif
+
 bool LedSegments::selectable(int pin) {
-  return GPIO_IS_VALID_OUTPUT_GPIO(pin) && (pin == gpioInUse || isLedOutput(pin)) &&
-         pin != relayPin && pin != sbPin && pin != ldrPin && pin != ledBuiltin;
+  if (!GPIO_IS_VALID_OUTPUT_GPIO(pin) || pin == relayPin || pin == sbPin || pin == ldrPin || pin == ledBuiltin) {
+    return false;
+  }
+  return pin == gpioInUse || (activePins & (1ULL << pin)) || isLedOutput(pin);
 }
 
-bool LedSegments::valid(uint16_t ledCount, bool checkOwnership) const {
+bool LedSegments::valid(uint16_t ledCount, JsonObjectConst settings) const {
   if (count < 2 || count > capacity) return false;
   uint16_t next = 0;
   for (uint8_t i = 0; i < count; ++i) {
     const auto &segment = outputs[i];
     const int pin = segment.gpio;
     if (segment.start != next || segment.stop <= next || !selectable(pin)) return false;
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+    if (usedByEthernet(pin, settings)) return false;
+#endif
     for (uint8_t j = 0; j < i; ++j) {
       if (outputs[j].gpio == pin) return false;
     }
-    if (checkOwnership) {
+    if (settings.isNull()) {
       if (!isLedOutput(pin)) return false;
       if (i && perimanGetPinBusType(pin) != ESP32_BUS_TYPE_INIT) return false;
-#ifdef TARGET_GLOWWORMLUCIFERINFULL
-      if (usedByEthernet(pin)) return false;
-#endif
     }
     next = segment.stop;
   }
@@ -121,7 +163,7 @@ LedSegments LedSegments::forStrip(uint16_t ledCount) {
   if (configured.count == 1 || colorMode < rgbMode || colorMode > lastRgbwMode) return single;
   LedSegments split = configured;
   split.outputs[0].gpio = gpioInUse;
-  if (!split.valid(ledCount, true)) {
+  if (!split.valid(ledCount)) {
     Serial.println(F("Invalid LED segments, using RMT on the primary GPIO"));
     return single;
   }

@@ -134,7 +134,7 @@ esp_err_t begin(const LedSegments &segments, bool rgbw) {
   if (unit) return ESP_ERR_INVALID_STATE;
   if (segments.count < 2 || segments.count > LedSegments::capacity) return ESP_ERR_INVALID_ARG;
   const uint16_t ledCount = segments.outputs[segments.count - 1].stop;
-  if (!segments.valid(ledCount, true)) return ESP_ERR_INVALID_ARG;
+  if (!segments.valid(ledCount)) return ESP_ERR_INVALID_ARG;
   channels = rgbw ? rgbwChannels : rgbChannels;
   dataLines = segments.count == narrowBus ? narrowBus : wideBus;
   colorBytes = ledCount * channels;

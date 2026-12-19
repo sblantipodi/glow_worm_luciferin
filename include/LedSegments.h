@@ -23,7 +23,13 @@
 #include <sdkconfig.h>
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32S31
 #define LUCIFERIN_PARLIO_SUPPORTED
+#elif CONFIG_IDF_TARGET_ESP32
+#define LUCIFERIN_I2S_PARALLEL_SUPPORTED
 #endif
+#endif
+
+#if defined(LUCIFERIN_PARLIO_SUPPORTED) || defined(LUCIFERIN_I2S_PARALLEL_SUPPORTED)
+#define LUCIFERIN_PARALLEL_LED_SUPPORTED
 #endif
 
 #include <stdint.h>
@@ -31,7 +37,7 @@
 // GPIO value used to disable optional hardware, including unused strip outputs.
 constexpr uint8_t GPIO_DISABLED = 255;
 
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
 #include <ArduinoJson.h>
 
 /** Contiguous logical LED ranges, with one physical GPIO per active segment. */
@@ -48,6 +54,7 @@ struct LedSegments {
   Segment outputs[capacity]{};
   uint8_t count = 1;
   static LedSegments configured;
+  static uint64_t activePins; ///< GPIOs currently owned by the parallel LED driver.
 
   /**
    * Reads the optional outputs from settings, skipping GPIO 255 and deriving the first range.
@@ -62,8 +69,17 @@ struct LedSegments {
    */
   void write(JsonDocument &settings) const;
 
+#if CONFIG_IDF_TARGET_ESP32 && defined(TARGET_GLOWWORMLUCIFERINFULL)
   /**
-   * Checks GPIO availability for the settings page, allowing the active strip pin.
+   * Appends the GPIOs used by each RMII profile for web form validation.
+   * @param profiles empty array indexed by Ethernet device number, starting with Ethernet off
+   */
+  static void writeRmiiPins(JsonArray profiles);
+#endif
+
+  /**
+   * Includes the current LED outputs among the candidate GPIOs on the settings page.
+   * valid() checks the Ethernet configuration submitted with the segments.
    * @param pin requested data GPIO
    * @return true for an output free of known board and auxiliary pin conflicts
    */
@@ -79,9 +95,10 @@ struct LedSegments {
   /**
    * Checks the configured data pins and range coverage.
    * @param ledCount total LEDs in the requested frame
-   * @param checkOwnership check live peripheral ownership after releasing the old driver
+   * @param settings proposed network configuration when saving, or null to check live
+   *                 peripheral ownership after releasing the old driver
    * @return true if the entire frame can be sent in parallel
    */
-  bool valid(uint16_t ledCount, bool checkOwnership) const;
+  bool valid(uint16_t ledCount, JsonObjectConst settings = {}) const;
 };
 #endif

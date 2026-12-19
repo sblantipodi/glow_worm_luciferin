@@ -275,16 +275,18 @@ void NetManager::getUDPStream() {
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
 
 #if defined(ARDUINO_ARCH_ESP32)
+bool NetManager::isEthernetDeviceSupported(int device) {
+#if CONFIG_IDF_TARGET_ESP32
+  constexpr int rmiiPresetCount = 9;
+  if (device >= 1 && device <= rmiiPresetCount) return true;
+#endif
+  constexpr int spiPresetCount = 2;
+  return device >= spiStartIdx && device <= spiStartIdx + spiPresetCount;
+}
+
 namespace {
 constexpr char wifiDisabledKey[] = "wifiDisabled";
 bool ethernetOnly = false;
-
-bool isEthernetDeviceSupported(int device) {
-#if CONFIG_IDF_TARGET_ESP32
-  if (device >= 1 && device <= 9) return true;
-#endif
-  return device >= spiStartIdx && device <= spiStartIdx + 2;
-}
 
 void maintainEthernetConnection() {
   static unsigned long lastWatchdogReset = 0;
@@ -323,7 +325,7 @@ void maintainEthernetConnection() {
  */
 void NetManager::loadNetworkPreferences() {
   const JsonDocument settings = BootstrapManager::readLittleFS(F("setup.json"));
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
   LedSegments::configured.read(settings[LedSegments::settingsKey]);
 #endif
   const int device = settings[F("ethd")].as<int>();
@@ -657,6 +659,7 @@ void NetManager::listenOnHttpGet() {
 
 /**
  * Registers the setup form, settings readback and save/reboot handlers.
+ * Reports segment layouts and GPIO choices for controllers with parallel output.
  * @param isSettingRoot serve the offline provisioning page at the root URL
  */
 void NetManager::manageAPSetting(bool isSettingRoot) {
@@ -738,7 +741,7 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
     }
 #endif
     prefsData += '"';
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
     JsonDocument layout;
     LedSegments::configured.write(layout);
     prefsData += F(",\"segments\":");
@@ -754,6 +757,12 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
       firstPin = false;
     }
     prefsData += ']';
+#if CONFIG_IDF_TARGET_ESP32
+    LedSegments::writeRmiiPins(layout.to<JsonArray>());
+    serializeJson(layout, rows);
+    prefsData += F(",\"rmiiPins\":");
+    prefsData += rows;
+#endif
 #endif
 #ifdef GLOW_WORM_MATTER
     prefsData += F(",\"matter\":true");
@@ -969,7 +978,8 @@ void NetManager::fromMqttStreamToStrip(char* payload) {
 }
 
 /**
- * Validates the web settings, replaces setup.json and schedules a reboot.
+ * Validates LED segments against the proposed network settings, replaces
+ * setup.json and schedules a reboot.
  * Older clients can omit the segment array to preserve the saved layout.
  * @return false with an HTTP error on invalid settings or a failed write
  */
@@ -1043,7 +1053,7 @@ bool NetManager::processFirmwareConfigWithReboot() {
     doc[F("additionalParam")] = !bootstrapManager.jsonDoc[F("additionalParam")].isNull()
                                   ? additionalParam
                                   : String(gpioInUse);
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
     LedSegments layout = LedSegments::configured;
     const JsonVariantConst rows = bootstrapManager.jsonDoc[LedSegments::settingsKey];
     if (!rows.isNull()) {
@@ -1052,7 +1062,7 @@ bool NetManager::processFirmwareConfigWithReboot() {
       const bool parsed = layout.read(rows);
       layout.outputs[0].gpio = primary;
       if (!parsed || (layout.count > 1 && (primary < 0 || primary >= GPIO_DISABLED ||
-          total < 1 || total > UINT16_MAX || !layout.valid(total, false)))) {
+          total < 1 || total > UINT16_MAX || !layout.valid(total, doc.as<JsonObjectConst>())))) {
         server.send(400, F("text/plain"), F("Invalid LED segment configuration."));
         return false;
       }

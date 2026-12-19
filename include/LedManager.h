@@ -84,7 +84,7 @@ public:
     bool transitioning = false;
     uint32_t transitionStartTime = 0;
 
-    /** Releases the current output. @return false if PARLIO could not be stopped safely. */
+    /** Releases the current output. @return false if the parallel driver could not be stopped safely. */
     bool cleanLEDs();
 
     void initEsp32();
@@ -93,6 +93,7 @@ public:
 
     void initEsp32DotStar();
 
+    /** Selects DotStar, a parallel driver for validated segments, or single-strip output on fallback. */
     void initLeds();
 
     void initStandard();

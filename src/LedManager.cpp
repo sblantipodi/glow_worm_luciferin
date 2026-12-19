@@ -19,9 +19,17 @@
 */
 
 #include "LedManager.h"
-#include "ParlioLedDriver.h"
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
 #include <esp32-hal-periman.h>
+#if defined(LUCIFERIN_I2S_PARALLEL_SUPPORTED)
+#include "I2sParallelLedDriver.h"
+namespace ParallelLedDriver = I2sParallelLedDriver;
+constexpr char parallelDriverName[] = "I2S";
+#elif defined(LUCIFERIN_PARLIO_SUPPORTED)
+#include "ParlioLedDriver.h"
+namespace ParallelLedDriver = ParlioLedDriver;
+constexpr char parallelDriverName[] = "PARLIO";
+#endif
 #endif
 
 /**
@@ -33,8 +41,8 @@ bool LedManager::canShow() const {
   if (ledsEsp32) return ledsEsp32->CanShow();
   if (ledsEsp32Rgbw) return ledsEsp32Rgbw->CanShow();
   if (ledsEsp32DotStar) return ledsEsp32DotStar->CanShow();
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
-  return ParlioLedDriver::canShow();
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+  return ParallelLedDriver::canShow();
 #else
   return false;
 #endif
@@ -55,8 +63,8 @@ bool LedManager::canShow() const {
  * @return microseconds per frame for WS2812x or SK6812
  */
 uint32_t LedManager::transferTimeUs() const {
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
-  const uint32_t parallelUs = ParlioLedDriver::transferTimeUs();
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+  const uint32_t parallelUs = ParallelLedDriver::transferTimeUs();
   if (parallelUs) return parallelUs;
 #endif
   constexpr uint32_t rgbPixelUs = 30;
@@ -68,7 +76,7 @@ uint32_t LedManager::transferTimeUs() const {
 
 /**
  * Submits the prepared logical strip, waiting for the previous transfer if needed.
- * @return false if no ESP32 output is available or PARLIO submission fails
+ * @return false if no ESP32 output is available or parallel submission fails
  */
 bool LedManager::ledShow() const {
 #if defined(ARDUINO_ARCH_ESP32)
@@ -79,8 +87,8 @@ bool LedManager::ledShow() const {
   } else if (ledsEsp32DotStar) {
     ledsEsp32DotStar->Show();
   } else {
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
-    return ParlioLedDriver::show() == ESP_OK;
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+    return ParallelLedDriver::show() == ESP_OK;
 #else
     return false;
 #endif
@@ -336,8 +344,8 @@ void LedManager::setPixelColor(uint16_t index, uint8_t rToOrder, uint8_t gToOrde
   } else if (ledsEsp32DotStar) {
     ledsEsp32DotStar->SetPixelColor(index, rgbColor);
   }
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
-  else if (uint8_t *pixel = ParlioLedDriver::pixel(index)) {
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+  else if (uint8_t *pixel = ParallelLedDriver::pixel(index)) {
     if (colorMode == 1) NeoRgbFeature::applyPixelColor(pixel, 0, rgbColor);
     else NeoRgbwFeature::applyPixelColor(pixel, 0, rgbwColor);
   }
@@ -400,8 +408,8 @@ RgbColor LedManager::getPixelColor(uint16_t index) const {
   if (ledsEsp32) return ledsEsp32->GetPixelColor(index);
   if (ledsEsp32Rgbw) return convertRgbwToRgb(ledsEsp32Rgbw->GetPixelColor(index));
   if (ledsEsp32DotStar) return ledsEsp32DotStar->GetPixelColor(index);
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
-  if (const uint8_t *pixel = ParlioLedDriver::pixel(index)) {
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+  if (const uint8_t *pixel = ParallelLedDriver::pixel(index)) {
     if (colorMode == 1) return NeoRgbFeature::retrievePixelColor(pixel, 0);
     return convertRgbwToRgb(NeoRgbwFeature::retrievePixelColor(pixel, 0));
   }
@@ -446,17 +454,18 @@ RgbColor LedManager::getPixelColor(uint16_t index) const {
 }
 
 /**
- * Releases the previous output before a GPIO, count or format change.
- * @return false if the PARLIO unit could not be released after retrying
+ * Releases the previous output and clears its GPIO reservations from the settings page.
+ * @return false if the parallel driver could not be released after retrying
  */
 bool LedManager::cleanLEDs() {
   boolean cleared = false;
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
-  const esp_err_t stopped = ParlioLedDriver::end();
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+  const esp_err_t stopped = ParallelLedDriver::end();
   if (stopped != ESP_OK) {
-    Serial.printf("PARLIO shutdown failed: %s\n", esp_err_to_name(stopped));
-    if (ParlioLedDriver::end() != ESP_OK) return false;
+    Serial.printf("%s shutdown failed: %s\n", parallelDriverName, esp_err_to_name(stopped));
+    if (ParallelLedDriver::end() != ESP_OK) return false;
   }
+  LedSegments::activePins = 0;
 #endif
 #if defined(ARDUINO_ARCH_ESP32)
   if (ledsEsp32 != NULL) {
@@ -709,12 +718,13 @@ void LedManager::initEsp32Rgbw() {
 
 /**
  * Releases the old output before checking ownership of the requested GPIOs.
- * Initializes a parallel layout on C5, C6 or S31 and falls back to one strip
- * on setup failure. DotStar always uses its own clock pin.
+ * Selects I2S on classic ESP32 or PARLIO on C5, C6 and S31 for valid parallel
+ * layouts. Records active output pins for settings readback. Uses RMT for one
+ * output or on setup failure. DotStar uses its clock pin.
  */
 void LedManager::initLeds() {
 #if defined(ARDUINO_ARCH_ESP32)
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
   // IDF reserves the RMT pin while the channel is alive. NeoPixelBus also
   // leaves data and clock pins registered as GPIO inputs on destruction.
   static uint8_t previousData = GPIO_DISABLED;
@@ -728,13 +738,16 @@ void LedManager::initLeds() {
   }
   const LedSegments segments = LedSegments::forStrip(dynamicLedNum);
   if (segments.count > 1) {
-    esp_err_t result = ParlioLedDriver::begin(segments, colorMode != 1);
-    if (result == ESP_OK) result = ParlioLedDriver::show();
+    esp_err_t result = ParallelLedDriver::begin(segments, colorMode != 1);
+    if (result == ESP_OK) result = ParallelLedDriver::show();
     if (result == ESP_OK) {
-      Serial.printf("PARLIO: %u segments\n", segments.count);
+      for (uint8_t i = 0; i < segments.count; ++i) {
+        LedSegments::activePins |= 1ULL << segments.outputs[i].gpio;
+      }
+      Serial.printf("%s: %u segments\n", parallelDriverName, segments.count);
       return;
     }
-    Serial.printf("PARLIO initialization failed: %s, using RMT\n", esp_err_to_name(result));
+    Serial.printf("%s initialization failed: %s, using RMT\n", parallelDriverName, esp_err_to_name(result));
   }
 #endif
   switch (colorMode) {
@@ -750,7 +763,7 @@ void LedManager::initLeds() {
       initEsp32DotStar();
       break;
   }
-#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
   if (ledsEsp32 || ledsEsp32Rgbw || ledsEsp32DotStar) previousData = gpioInUse;
   if (ledsEsp32DotStar) previousClock = gpioClockInUse;
 #endif

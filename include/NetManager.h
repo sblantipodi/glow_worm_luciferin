@@ -154,6 +154,14 @@ public:
     static void checkConnection();
 
 #if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
+    /**
+     * Checks the available Ethernet profiles before indexing the board tables.
+     * @param device Ethernet selection from setup.json
+     * @return true for a supported RMII profile, custom SPI or a supported SPI preset
+     */
+    static bool isEthernetDeviceSupported(int device);
+
+    /** Loads LED segments and Ethernet preferences before LED initialization. */
     static void loadNetworkPreferences();
     static bool wifiDisabled();
     static void startEthernetOnly();
