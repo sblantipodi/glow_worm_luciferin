@@ -179,8 +179,8 @@ static uint16_t dotStarLedCount = 0;
 
 /**
  * Checks whether displaying the older of two fresh frames can fit the remaining
- * time budget. At 800 kbit/s each RGB pixel takes 30 us and each RGBW pixel
- * takes 40 us, plus one reset per strip. Grouped LEDs still use one slot each.
+ * time budget. Uses the longest active parallel segment, the single strip
+ * wire time or the measured DotStar transfer time.
  * @param ledCount physical LED count of the newer frame
  * @param budgetUs time left for the older transfer in microseconds
  * @return true if the strip is ready and no resize or long transfer is required
@@ -192,25 +192,25 @@ static bool canShowUdpPair(uint16_t ledCount, uint32_t budgetUs) {
     if (dotStarLedCount != ledCount || !dotStarShowUs) return false;
     transferUs = dotStarShowUs;
   } else {
-    transferUs = colorMode == 1 ? 30u * ledCount + 300u : 40u * ledCount + 80u;
+    transferUs = ledManager.transferTimeUs();
   }
   return transferUs <= budgetUs && ledManager.canShow();
 }
 
 /**
- * Updates stream liveness and FPS only for frames submitted to the strip.
- * Sample the synchronous DotStar transfer for future pair decisions.
+ * Updates stream liveness and FPS on successful submission and measures
+ * synchronous DotStar transfers for future pair decisions.
  */
 static void showUdpFrame() {
-  lastStream = lastUdpMsgReceived = millis();
-  ++framerateCounter;
   const bool dotStar = colorMode == 5;
   const uint32_t startUs = dotStar ? micros() : 0;
-  ledManager.ledShow();
+  if (!ledManager.ledShow()) return;
   if (dotStar) {
     dotStarShowUs = micros() - startUs;
     dotStarLedCount = ledManager.dynamicLedNum;
   }
+  lastStream = lastUdpMsgReceived = millis();
+  ++framerateCounter;
 }
 
 /**
@@ -317,8 +317,15 @@ void maintainEthernetConnection() {
 }
 } // namespace
 
+/**
+ * Loads saved LED outputs before strip initialization and applies Ethernet-only
+ * preferences when the configured adapter and network settings are available.
+ */
 void NetManager::loadNetworkPreferences() {
   const JsonDocument settings = BootstrapManager::readLittleFS(F("setup.json"));
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  LedSegments::configured.read(settings[LedSegments::settingsKey]);
+#endif
   const int device = settings[F("ethd")].as<int>();
   ethernetOnly = settings[wifiDisabledKey] == true && isEthernetDeviceSupported(device);
   if (!ethernetOnly || !WifiManager::isWifiConfigured()) return;
@@ -649,7 +656,8 @@ void NetManager::listenOnHttpGet() {
 }
 
 /**
- * Manage AP Settings
+ * Registers the setup form, settings readback and save/reboot handlers.
+ * @param isSettingRoot serve the offline provisioning page at the root URL
  */
 void NetManager::manageAPSetting(bool isSettingRoot) {
   if (isSettingRoot) {
@@ -729,11 +737,28 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
       }
     }
 #endif
-#ifdef GLOW_WORM_MATTER
-    prefsData += F("\",\"matter\":true}");
-#else
-    prefsData += F("\"}");
+    prefsData += '"';
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+    JsonDocument layout;
+    LedSegments::configured.write(layout);
+    prefsData += F(",\"segments\":");
+    String rows;
+    serializeJson(layout[LedSegments::settingsKey], rows);
+    prefsData += rows;
+    prefsData += F(",\"segmentPins\":[");
+    bool firstPin = true;
+    for (int pin = 0; pin < SOC_GPIO_PIN_COUNT; ++pin) {
+      if (!LedSegments::selectable(pin)) continue;
+      if (!firstPin) prefsData += ',';
+      prefsData += pin;
+      firstPin = false;
+    }
+    prefsData += ']';
 #endif
+#ifdef GLOW_WORM_MATTER
+    prefsData += F(",\"matter\":true");
+#endif
+    prefsData += '}';
     server.send(200, F("application/json"), prefsData);
     startUDP();
   });
@@ -890,8 +915,9 @@ void NetManager::httpCallback(bool (*callback)()) {
 }
 
 /**
- * Get data from the stream and send to the strip
- * @param payload stream data
+ * Parses the MQTT stream in place, resizes the strip when needed and counts
+ * submitted frames. A zero LED count stops streaming.
+ * @param payload mutable, null-terminated comma-separated frame
  */
 void NetManager::fromMqttStreamToStrip(char* payload) {
   uint32_t myLeds;
@@ -936,17 +962,16 @@ void NetManager::fromMqttStreamToStrip(char* payload) {
       ptr = strtok_r(nullptr, delimiters, &saveptr);
     }
   }
-  if (effect != Effect::solid) {
+  if (effect != Effect::solid && ledManager.ledShow()) {
     framerateCounter++;
     lastStream = millis();
-    ledManager.ledShow();
   }
 }
 
 /**
- * Process Firmware Configuration sent from Firefly Luciferin, this config requires reboot
- * @param json StaticJsonDocument
- * @return true if message is correctly processed
+ * Validates the web settings, replaces setup.json and schedules a reboot.
+ * Older clients can omit the segment array to preserve the saved layout.
+ * @return false with an HTTP error on invalid settings or a failed write
  */
 bool NetManager::processFirmwareConfigWithReboot() {
   String deviceName = bootstrapManager.jsonDoc[F("deviceName")];
@@ -1018,6 +1043,22 @@ bool NetManager::processFirmwareConfigWithReboot() {
     doc[F("additionalParam")] = !bootstrapManager.jsonDoc[F("additionalParam")].isNull()
                                   ? additionalParam
                                   : String(gpioInUse);
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+    LedSegments layout = LedSegments::configured;
+    const JsonVariantConst rows = bootstrapManager.jsonDoc[LedSegments::settingsKey];
+    if (!rows.isNull()) {
+      const int primary = doc[F("additionalParam")].as<int>();
+      const int total = lednum.toInt();
+      const bool parsed = layout.read(rows);
+      layout.outputs[0].gpio = primary;
+      if (!parsed || (layout.count > 1 && (primary < 0 || primary >= GPIO_DISABLED ||
+          total < 1 || total > UINT16_MAX || !layout.valid(total, false)))) {
+        server.send(400, F("text/plain"), F("Invalid LED segment configuration."));
+        return false;
+      }
+    }
+    layout.write(doc);
+#endif
   }
   else {
     server.sendHeader(F("Access-Control-Allow-Origin"), "*");

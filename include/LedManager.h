@@ -84,7 +84,8 @@ public:
     bool transitioning = false;
     uint32_t transitionStartTime = 0;
 
-    void cleanLEDs();
+    /** Releases the current output. @return false if PARLIO could not be stopped safely. */
+    bool cleanLEDs();
 
     void initEsp32();
 
@@ -108,10 +109,14 @@ public:
 
     void initDotStar();
 
-    void ledShow() const;
+    /** Submits the logical strip. @return false if the output is unavailable or submission failed. */
+    bool ledShow() const;
 
     /** Returns true when the active strip can start a transfer without waiting for its predecessor. */
     bool canShow() const;
+
+    /** @return Microseconds needed by the active one-wire output, including reset time. */
+    uint32_t transferTimeUs() const;
 
     void setPixelColor(uint16_t index, uint8_t r, uint8_t g, uint8_t b) const;
 

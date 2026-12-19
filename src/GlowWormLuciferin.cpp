@@ -30,7 +30,9 @@
 static uint32_t usbUartBaud = 0;
 
 /**
- * Setup function
+ * Loads the stored pin assignments before selecting the strip outputs,
+ * starts the configured transports and restores the lighting state.
+ * Logs an error if the ESP32 LDR task cannot be created.
  */
 void setup() {
   String ledBiFromStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.LED_BUILTIN_PARAM);
@@ -40,6 +42,14 @@ void setup() {
   String sbPinFromStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.SB_PIN_PARAM);
   if (!sbPinFromStorage.isEmpty() && sbPinFromStorage != ERROR) {
     sbPin = sbPinFromStorage.toInt();
+  }
+  String relayPinFromStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.RELAY_PIN_PARAM);
+  if (!relayPinFromStorage.isEmpty() && relayPinFromStorage != ERROR) {
+    relayPin = relayPinFromStorage.toInt();
+  }
+  String ldrPinFromStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.LDR_PIN_PARAM);
+  if (!ldrPinFromStorage.isEmpty() && ldrPinFromStorage != ERROR) {
+    ldrPin = ldrPinFromStorage.toInt();
   }
   BootstrapManager::isWifiConfigured();
 #if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
@@ -204,9 +214,7 @@ void setup() {
                                                                      ledManager.LDR_INTER_PARAM);
   String ldrMinFromStorage = bootstrapManager.readValueFromFile(ledManager.LDR_FILENAME, ledManager.MIN_LDR_PARAM);
   String ldrMaxFromStorage = bootstrapManager.readValueFromFile(ledManager.LDR_CAL_FILENAME, ledManager.MAX_LDR_PARAM);
-  String relayPinFromStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.RELAY_PIN_PARAM);
   String relayInvStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.RELAY_INV_PARAM);
-  String ldrPinFromStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.LDR_PIN_PARAM);
 
   if (!ldrFromStorage.isEmpty() && ldrFromStorage != ERROR) {
     ldrEnabled = ldrFromStorage == TRUE;
@@ -220,14 +228,8 @@ void setup() {
   if (!ldrMinFromStorage.isEmpty() && ldrMinFromStorage != ERROR && ldrMinFromStorage.toInt() != 0) {
     ldrMin = ldrMinFromStorage.toInt();
   }
-  if (!relayPinFromStorage.isEmpty() && relayPinFromStorage != ERROR) {
-    relayPin = relayPinFromStorage.toInt();
-  }
   if (!relayInvStorage.isEmpty() && relayInvStorage != ERROR) {
     relInv = relayInvStorage == TRUE;
-  }
-  if (!ldrPinFromStorage.isEmpty() && ldrPinFromStorage != ERROR) {
-    ldrPin = ldrPinFromStorage.toInt();
   }
   if (!ldrMaxFromStorage.isEmpty() && ldrMaxFromStorage != ERROR && ldrMaxFromStorage.toInt() != 0) {
     ldrDivider = ldrMaxFromStorage.toInt();
@@ -592,6 +594,7 @@ bool usbStreamingEnabled() {
  * stream, while a separate absolute deadline prevents a slow trickle of
  * bytes from keeping old colors eligible indefinitely. Full firmware also
  * drains inactive input so a later USB session cannot replay queued colors.
+ * Only a successful LED submission updates the USB frame counter and timestamp.
  */
 void receiveUsbFrames() {
   const bool streaming = usbStreamingEnabled();
@@ -639,9 +642,8 @@ void receiveUsbFrames() {
 
   // A later read or RGB expansion can have used the remaining display time.
   const uint32_t now = millis();
-  if (effect != Effect::GlowWorm || latest.fresh(now, usbUartBaud)) {
+  if ((effect != Effect::GlowWorm || latest.fresh(now, usbUartBaud)) && ledManager.ledShow()) {
     ledManager.lastLedUpdate = now;
-    ledManager.ledShow();
     ++framerateCounterSerial;
   }
 }

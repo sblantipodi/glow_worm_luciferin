@@ -22,8 +22,7 @@
 
 #include <Arduino.h>
 
-// GPIO value used to disable optional hardware.
-constexpr uint8_t GPIO_DISABLED = 255;
+#include "LedSegments.h"
 
 #if defined(ESP8266)
 #define LDR_DIVIDER 1024

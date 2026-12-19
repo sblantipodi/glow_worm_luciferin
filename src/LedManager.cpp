@@ -19,17 +19,25 @@
 */
 
 #include "LedManager.h"
+#include "ParlioLedDriver.h"
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+#include <esp32-hal-periman.h>
+#endif
 
 /**
- * Polls the sole active strip without waiting. The independent built-in status
- * LED does not participate in streaming.
- * @return false while the strip is transmitting or has not been initialized
+ * Polls the active strip or parallel segments independently of the status LED.
+ * @return true when a transfer can start without waiting for a previous frame
  */
 bool LedManager::canShow() const {
 #if defined(ARDUINO_ARCH_ESP32)
   if (ledsEsp32) return ledsEsp32->CanShow();
   if (ledsEsp32Rgbw) return ledsEsp32Rgbw->CanShow();
-  return ledsEsp32DotStar && ledsEsp32DotStar->CanShow();
+  if (ledsEsp32DotStar) return ledsEsp32DotStar->CanShow();
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  return ParlioLedDriver::canShow();
+#else
+  return false;
+#endif
 #else
   if (ledsDma) return ledsDma->CanShow();
   if (ledsDmaRgbw) return ledsDmaRgbw->CanShow();
@@ -42,22 +50,40 @@ bool LedManager::canShow() const {
 }
 
 /**
- * Show LEDs
+ * Estimates the wire time for the current one-wire output. Parallel transfers
+ * take as long as their longest segment, including the shared reset.
+ * @return microseconds per frame for WS2812x or SK6812
  */
-void LedManager::ledShow() const {
+uint32_t LedManager::transferTimeUs() const {
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  const uint32_t parallelUs = ParlioLedDriver::transferTimeUs();
+  if (parallelUs) return parallelUs;
+#endif
+  constexpr uint32_t rgbPixelUs = 30;
+  constexpr uint32_t rgbwPixelUs = 40;
+  constexpr uint32_t rgbResetUs = 300;
+  constexpr uint32_t rgbwResetUs = 80;
+  return colorMode == 1 ? rgbPixelUs * dynamicLedNum + rgbResetUs : rgbwPixelUs * dynamicLedNum + rgbwResetUs;
+}
+
+/**
+ * Submits the prepared logical strip, waiting for the previous transfer if needed.
+ * @return false if no ESP32 output is available or PARLIO submission fails
+ */
+bool LedManager::ledShow() const {
 #if defined(ARDUINO_ARCH_ESP32)
-  switch (colorMode) {
-    case 1:
-      ledsEsp32->Show();
-      break;
-    case 2:
-    case 3:
-    case 4:
-      ledsEsp32Rgbw->Show();
-      break;
-    case 5:
-      ledsEsp32DotStar->Show();
-      break;
+  if (ledsEsp32) {
+    ledsEsp32->Show();
+  } else if (ledsEsp32Rgbw) {
+    ledsEsp32Rgbw->Show();
+  } else if (ledsEsp32DotStar) {
+    ledsEsp32DotStar->Show();
+  } else {
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+    return ParlioLedDriver::show() == ESP_OK;
+#else
+    return false;
+#endif
   }
 #else
   if (gpioInUse == 3) {
@@ -101,6 +127,7 @@ void LedManager::ledShow() const {
     }
   }
 #endif
+  return true;
 }
 
 /**
@@ -273,11 +300,12 @@ RgbwColor calculateRgbwMode(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 /**
- * Set pixel color
- * @param index LED num
- * @param r red channel
- * @param g green channel
- * @param b blu channel
+ * Applies the current color corrections and writes a logical pixel to the
+ * active strip buffer. Ignores indices outside the strip.
+ * @param index zero-based LED index across all segments
+ * @param rToOrder red channel
+ * @param gToOrder green channel
+ * @param bToOrder blue channel
  */
 void LedManager::setPixelColor(uint16_t index, uint8_t rToOrder, uint8_t gToOrder, uint8_t bToOrder) const {
   if (index >= dynamicLedNum) {
@@ -297,21 +325,23 @@ void LedManager::setPixelColor(uint16_t index, uint8_t rToOrder, uint8_t gToOrde
     case 5:
       rgbColor = calculateRgbMode(rToOrder, gToOrder, bToOrder);
       break;
+    default:
+      return;
   }
 #if defined(ARDUINO_ARCH_ESP32)
-  switch (colorMode) {
-    case 1:
-      ledsEsp32->SetPixelColor(index, rgbColor);
-      break;
-    case 2:
-    case 3:
-    case 4:
-      ledsEsp32Rgbw->SetPixelColor(index, rgbwColor);
-      break;
-    case 5:
-      ledsEsp32DotStar->SetPixelColor(index, rgbColor);
-      break;
+  if (ledsEsp32) {
+    ledsEsp32->SetPixelColor(index, rgbColor);
+  } else if (ledsEsp32Rgbw) {
+    ledsEsp32Rgbw->SetPixelColor(index, rgbwColor);
+  } else if (ledsEsp32DotStar) {
+    ledsEsp32DotStar->SetPixelColor(index, rgbColor);
   }
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  else if (uint8_t *pixel = ParlioLedDriver::pixel(index)) {
+    if (colorMode == 1) NeoRgbFeature::applyPixelColor(pixel, 0, rgbColor);
+    else NeoRgbwFeature::applyPixelColor(pixel, 0, rgbwColor);
+  }
+#endif
 #else
   if (gpioInUse == 3) {
     switch (colorMode) {
@@ -359,20 +389,23 @@ RgbColor convertRgbwToRgb(RgbwColor colorRGBW) {
   return RgbColor(red, green, blue);
 }
 
+/**
+ * Reads the current editable color for effects, including during DMA.
+ * @param index zero-based LED index across all segments
+ * @return the stored color converted to RGB, or black for an unavailable pixel
+ */
 RgbColor LedManager::getPixelColor(uint16_t index) const {
-  RgbColor rgbColor;
-  RgbwColor rgbwColor;
+  if (index >= dynamicLedNum) return RgbColor(0, 0, 0);
 #if defined(ARDUINO_ARCH_ESP32)
-  switch (colorMode) {
-    case 1:
-      return ledsEsp32->GetPixelColor(index);
-    case 2:
-    case 3:
-    case 4:
-      return convertRgbwToRgb(ledsEsp32Rgbw->GetPixelColor(index));
-    case 5:
-      return ledsEsp32DotStar->GetPixelColor(index);
+  if (ledsEsp32) return ledsEsp32->GetPixelColor(index);
+  if (ledsEsp32Rgbw) return convertRgbwToRgb(ledsEsp32Rgbw->GetPixelColor(index));
+  if (ledsEsp32DotStar) return ledsEsp32DotStar->GetPixelColor(index);
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  if (const uint8_t *pixel = ParlioLedDriver::pixel(index)) {
+    if (colorMode == 1) return NeoRgbFeature::retrievePixelColor(pixel, 0);
+    return convertRgbwToRgb(NeoRgbwFeature::retrievePixelColor(pixel, 0));
   }
+#endif
 #else
   if (gpioInUse == 3) {
     switch (colorMode) {
@@ -413,10 +446,18 @@ RgbColor LedManager::getPixelColor(uint16_t index) const {
 }
 
 /**
- * Clean the LEDs before reinit
+ * Releases the previous output before a GPIO, count or format change.
+ * @return false if the PARLIO unit could not be released after retrying
  */
-void LedManager::cleanLEDs() {
+bool LedManager::cleanLEDs() {
   boolean cleared = false;
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  const esp_err_t stopped = ParlioLedDriver::end();
+  if (stopped != ESP_OK) {
+    Serial.printf("PARLIO shutdown failed: %s\n", esp_err_to_name(stopped));
+    if (ParlioLedDriver::end() != ESP_OK) return false;
+  }
+#endif
 #if defined(ARDUINO_ARCH_ESP32)
   if (ledsEsp32 != NULL) {
     while (!ledsEsp32->CanShow()) { yield(); }
@@ -475,7 +516,9 @@ void LedManager::cleanLEDs() {
 #endif
   if (cleared) {
     Serial.println("LEDs cleared");
-  }}
+  }
+  return true;
+}
 
 /**
  * Init led strip. No hardware, ALL GPIO, yes serial read/write
@@ -605,11 +648,12 @@ void LedManager::initDmaRgbw() {
 }
 
 /**
- * Init led strip RGB. Hardware, ALL GPIO, yes serial read/write
+ * Releases the previous output and initializes one WS2812x strip on RMT.
+ * Leaves the output unavailable on allocation or teardown failure.
  */
 void LedManager::initEsp32() {
 #if defined(ARDUINO_ARCH_ESP32)
-  cleanLEDs();
+  if (!cleanLEDs()) return;
   ledsEsp32 = new NeoPixelBus<NeoRgbFeature, NeoWs2812xMethod>(dynamicLedNum, gpioInUse); // and recreate with new count
   if (ledsEsp32 == NULL) {
     Serial.println(F("OUT OF MEMORY"));
@@ -624,11 +668,12 @@ void LedManager::initEsp32() {
 }
 
 /**
- * Init led strip RGB. Hardware, ALL GPIO, yes serial read/write
+ * Releases the previous output and initializes DotStar on its data and clock pins.
+ * Leaves the output unavailable on allocation or teardown failure.
  */
 void LedManager::initEsp32DotStar() {
 #if defined(ARDUINO_ARCH_ESP32)
-  cleanLEDs();
+  if (!cleanLEDs()) return;
   ledsEsp32DotStar = new NeoPixelBus<DotStarRgbFeature, DotStarMethod>(dynamicLedNum, gpioClockInUse, gpioInUse); // and recreate with new count
   if (ledsEsp32DotStar == NULL) {
     Serial.println(F("OUT OF MEMORY"));
@@ -643,11 +688,12 @@ void LedManager::initEsp32DotStar() {
 }
 
 /**
- * Init led strip RGBW. Hardware, ALL GPIO, yes serial read/write
+ * Releases the previous output and initializes one SK6812 strip on RMT.
+ * Leaves the output unavailable on allocation or teardown failure.
  */
 void LedManager::initEsp32Rgbw() {
 #if defined(ARDUINO_ARCH_ESP32)
-  cleanLEDs();
+  if (!cleanLEDs()) return;
   ledsEsp32Rgbw = new NeoPixelBus<NeoRgbwFeature, NeoSk6812Method>(dynamicLedNum, gpioInUse); // and recreate with new count
   if (ledsEsp32Rgbw == NULL) {
     Serial.println(F("OUT OF MEMORY"));
@@ -662,10 +708,35 @@ void LedManager::initEsp32Rgbw() {
 }
 
 /**
- * Init LEDs
+ * Releases the old output before checking ownership of the requested GPIOs.
+ * Initializes a parallel layout on C5, C6 or S31 and falls back to one strip
+ * on setup failure. DotStar always uses its own clock pin.
  */
 void LedManager::initLeds() {
 #if defined(ARDUINO_ARCH_ESP32)
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  // IDF reserves the RMT pin while the channel is alive. NeoPixelBus also
+  // leaves data and clock pins registered as GPIO inputs on destruction.
+  static uint8_t previousData = GPIO_DISABLED;
+  static uint8_t previousClock = GPIO_DISABLED;
+  if (LedSegments::configured.count > 1) {
+    if (!cleanLEDs()) return;
+    for (uint8_t pin : {previousData, previousClock}) {
+      if (pin != GPIO_DISABLED && perimanGetPinBusType(pin) == ESP32_BUS_TYPE_GPIO) perimanClearPinBus(pin);
+    }
+    previousData = previousClock = GPIO_DISABLED;
+  }
+  const LedSegments segments = LedSegments::forStrip(dynamicLedNum);
+  if (segments.count > 1) {
+    esp_err_t result = ParlioLedDriver::begin(segments, colorMode != 1);
+    if (result == ESP_OK) result = ParlioLedDriver::show();
+    if (result == ESP_OK) {
+      Serial.printf("PARLIO: %u segments\n", segments.count);
+      return;
+    }
+    Serial.printf("PARLIO initialization failed: %s, using RMT\n", esp_err_to_name(result));
+  }
+#endif
   switch (colorMode) {
     case 1:
       initEsp32();
@@ -679,6 +750,10 @@ void LedManager::initLeds() {
       initEsp32DotStar();
       break;
   }
+#ifdef LUCIFERIN_PARLIO_SUPPORTED
+  if (ledsEsp32 || ledsEsp32Rgbw || ledsEsp32DotStar) previousData = gpioInUse;
+  if (ledsEsp32DotStar) previousClock = gpioClockInUse;
+#endif
 #else
   if (gpioInUse == 3) {
       switch (colorMode) {
@@ -816,15 +891,15 @@ void LedManager::setPins(uint8_t relayPinParam, uint8_t sbPinParam, uint8_t ldrP
 }
 
 /**
- * Set color mode, store it, reinit led strip
- * @param newColorMode color mode to use
+ * Persists the requested color mode and rebuilds the output when switching
+ * between RGB, RGBW and DotStar. RGBW variants share the same wire format.
+ * @param newColorMode Glow Worm color mode from the serial configuration
  */
 void LedManager::setColorModeInit(uint8_t newColorMode) {
   if (colorMode != newColorMode) {
     setColorMode(newColorMode);
   }
-  // single assignment: re-init is only needed when crossing the RGB/RGBW boundary, but initLeds() picks the strip from colorMode, so the value must be set before the call
-  bool reinit = (newColorMode > 1 && colorMode == 1) || (newColorMode == 1 && colorMode > 1);
+  const bool reinit = (newColorMode == 1) != (colorMode == 1) || (newColorMode == 5) != (colorMode == 5);
   colorMode = newColorMode;
   if (reinit) {
     initLeds();
