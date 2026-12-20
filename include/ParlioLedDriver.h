@@ -30,9 +30,10 @@ namespace ParlioLedDriver {
   /**
    * Allocates the logical strip and two DMA frames, then enables the configured GPIOs.
    * Call end() before changing the layout.
-   * @param segments validated physical outputs for the logical strip
+   * @param segments validated physical outputs with the primary GPIO released
    * @param rgbw true for SK6812 RGBW, false for WS2812x RGB
-   * @return ESP_OK on success or an ESP-IDF error for an invalid layout, size, state or setup failure
+   * @return ESP_OK on success, ESP_ERR_INVALID_STATE if active or the primary pin is busy,
+   *         or an ESP-IDF error for invalid layouts, size or hardware setup failure
    */
   esp_err_t begin(const LedSegments &segments, bool rgbw);
 

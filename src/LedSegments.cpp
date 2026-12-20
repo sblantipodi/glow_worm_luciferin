@@ -25,8 +25,8 @@
 #include <driver/gpio.h>
 #include <esp32-hal-periman.h>
 #include <esp_private/esp_gpio_reserve.h>
-#if defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED) && ARDUINO_USB_CDC_ON_BOOT
-#include <soc/usb_pins.h>
+#if ARDUINO_USB_CDC_ON_BOOT && (defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED) || defined(LUCIFERIN_PARLIO_SUPPORTED))
+#include <soc/io_mux_reg.h>
 #endif
 
 LedSegments LedSegments::configured;
@@ -132,8 +132,8 @@ void LedSegments::writeRmiiPins(JsonArray profiles) {
 #endif
 
 bool LedSegments::selectable(int pin) {
-#if defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED) && ARDUINO_USB_CDC_ON_BOOT
-  if (pin == USBPHY_DM_NUM || pin == USBPHY_DP_NUM) return false;
+#if ARDUINO_USB_CDC_ON_BOOT && (defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED) || defined(LUCIFERIN_PARLIO_SUPPORTED))
+  if (pin == USB_INT_PHY0_DM_GPIO_NUM || pin == USB_INT_PHY0_DP_GPIO_NUM) return false;
 #endif
   if (!GPIO_IS_VALID_OUTPUT_GPIO(pin) || pin == relayPin || pin == sbPin || pin == ldrPin || pin == ledBuiltin) {
     return false;

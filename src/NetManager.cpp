@@ -19,275 +19,31 @@
 */
 
 #include "NetManager.h"
-#include "MatterManager.h"
-#include <cmath>
+
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
 #include <stdarg.h>
 #include <stdio.h>
 #if defined(ARDUINO_ARCH_ESP32)
-#include <esp_system.h>
-#include <esp_timer.h>
-#endif
-#if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
-#include <algorithm>
 #include <esp_mac.h>
-#include <lwip/sockets.h>
-
-bool LuciferinUDP::begin(uint16_t port) {
-  stop();
-  fd = lwip_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (fd < 0) return false;
-
-  sockaddr_in local{};
-  local.sin_family = AF_INET;
-  local.sin_port = htons(port);
-  local.sin_addr.s_addr = htonl(INADDR_ANY);
-  const int enabled = 1;
-  lwip_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enabled, sizeof(enabled));
-  if (lwip_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) < 0 ||
-      lwip_bind(fd, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) < 0) {
-    stop();
-    return false;
-  }
-  return true;
-}
-
-void LuciferinUDP::stop() {
-  if (fd >= 0) {
-    lwip_close(fd);
-    fd = -1;
-  }
-}
-
-int LuciferinUDP::readPacket(char *buffer, size_t capacity) {
-  if (fd < 0) return -1;
-  sockaddr_in source{};
-  socklen_t size = sizeof(source);
-  const int count = lwip_recvfrom(fd, buffer, capacity, MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&source), &size);
-  if (count < 0) return -1;
-  sender = IPAddress(source.sin_addr.s_addr);
-  senderPort = ntohs(source.sin_port);
-  return std::min(count, static_cast<int>(capacity));
-}
-
-void LuciferinUDP::sendText(IPAddress destination, uint16_t port, const char *text) {
-  if (fd < 0) return;
-  sockaddr_in remote{};
-  remote.sin_family = AF_INET;
-  remote.sin_port = htons(port);
-  remote.sin_addr.s_addr = static_cast<uint32_t>(destination);
-  // Preserve NetworkUDP's datagram boundaries for long status messages.
-  size_t remaining = strlen(text);
-  do {
-    const size_t len = std::min(remaining, size_t{1460});
-    if (lwip_sendto(fd, text, len, MSG_DONTWAIT, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) < 0) return;
-    text += len;
-    remaining -= len;
-  } while (remaining);
-}
 #endif
-
-static constexpr const char *PING = "PING";
-static constexpr const char *DN = "DN";
-static constexpr const char *DNStatic = "DNStatic";
+#endif
 
 [[maybe_unused]] boolean NetManager::firmwareUpgrade = false;
 size_t NetManager::updateSize = 0;
 
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+
 #ifndef NET_MANAGER_JSON_BUFFERS_ON_STACK
 static char jsonStatus[512];
 static char jsonUdp[512];
-static char jsonPrefs[512];
 #endif
 
-// ffeffect is written from the network (setLeds/processJson); clamping it makes the
-// /prefs fixed buffer overflow-proof (same treatment as deviceName / DEVICE_NAME_MAX_LEN)
+// Limit network effect names to fit the fixed /prefs response buffer.
 static constexpr size_t FFEFFECT_MAX_LEN = 64;
 
-/**
- * Append formatted data to a fixed JSON buffer
- * @param buf destination buffer
- * @param size buffer size
- * @param len current payload length (updated on success)
- * @param fmt printf-style format
- * @return false if the buffer would overflow (caller must fall back to a dynamic build)
- */
-static bool jsonAppend(char *buf, size_t size, size_t &len, const char *fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  int n = vsnprintf(buf + len, size - len, fmt, ap);
-  va_end(ap);
-  if (n < 0 || (size_t) n >= size - len) {
-    return false;
-  }
-  len += (size_t) n;
-  return true;
-}
-
-/**
- * Highest framerate between the UDP and the serial counters
- * @return max framerate
- */
-static float maxFramerate() {
-  return framerate > framerateSerial ? framerate : framerateSerial;
-}
-
-
-/**
- * Compute the subnet broadcast so this device can announce itself before receiving Firefly's discovery PING.
- */
-static IPAddress localDiscoveryBroadcast() {
 #if defined(ARDUINO_ARCH_ESP32)
-  IPAddress localIp = ethConnected ? ETH.localIP() : WiFi.localIP();
-  IPAddress subnet = ethConnected ? ETH.subnetMask() : WiFi.subnetMask();
-#else
-  IPAddress localIp = WiFi.localIP();
-  IPAddress subnet = WiFi.subnetMask();
-#endif
-  if (localIp[0] == 0 || subnet[0] == 0) {
-    return IPAddress();
-  }
-  return IPAddress(localIp[0] | ~subnet[0], localIp[1] | ~subnet[1],
-                   localIp[2] | ~subnet[2], localIp[3] | ~subnet[3]);
-}
-
-static UdpFrameReceiver udpFrames;
-
-/**
- * Resizes the strip if needed and copies a complete GlowStream frame into it.
- * Applies the frame brightness when LDR control is inactive and blanks the
- * strip during sensor readings if the configured LDR mode requires it.
- * @param frame receiver holding the physical RGB pixels for this callback
- */
-static void prepareUdpFrame(const UdpFrameReceiver &frame) {
-  if (ledManager.dynamicLedNum != frame.ledCount()) {
-    LedManager::setNumLed(frame.ledCount());
-    ledManager.initLeds();
-  }
-  const bool ldr = Globals::isLdrEnabled();
-  if (!ldr) brightness = frame.brightness();
-  const bool blank = ldr && ldrInterval != 0 && ldrReading && ldrTurnOff;
-  const auto *pixels = frame.pixels();
-  for (uint16_t i = 0; i < frame.ledCount(); ++i) {
-    if (blank) ledManager.setPixelColor(i, 0, 0, 0);
-    else ledManager.setPixelColor(i, pixels[i].r, pixels[i].g, pixels[i].b);
-  }
-}
-
-// DotStar uses synchronous software clocking. Its cost depends on the board.
-static uint32_t dotStarShowUs = 0;
-static uint16_t dotStarLedCount = 0;
-
-/**
- * Checks whether displaying the older of two fresh frames can fit the remaining
- * time budget. Uses the longest active parallel segment, the single strip
- * wire time or the measured DotStar transfer time.
- * @param ledCount physical LED count of the newer frame
- * @param budgetUs time left for the older transfer in microseconds
- * @return true if the strip is ready and no resize or long transfer is required
- */
-static bool canShowUdpPair(uint16_t ledCount, uint32_t budgetUs) {
-  if (ledCount != ledManager.dynamicLedNum) return false;
-  uint32_t transferUs;
-  if (colorMode == 5) {
-    if (dotStarLedCount != ledCount || !dotStarShowUs) return false;
-    transferUs = dotStarShowUs;
-  } else {
-    transferUs = ledManager.transferTimeUs();
-  }
-  return transferUs <= budgetUs && ledManager.canShow();
-}
-
-/**
- * Updates stream liveness and FPS on successful submission and measures
- * synchronous DotStar transfers for future pair decisions.
- */
-static void showUdpFrame() {
-  const bool dotStar = colorMode == 5;
-  const uint32_t startUs = dotStar ? micros() : 0;
-  if (!ledManager.ledShow()) return;
-  if (dotStar) {
-    dotStarShowUs = micros() - startUs;
-    dotStarLedCount = ledManager.dynamicLedNum;
-  }
-  lastStream = lastUdpMsgReceived = millis();
-  ++framerateCounter;
-}
-
-/**
- * Drains GlowStream datagrams before processing text discovery messages.
- * Preserves the exact UDP length even when a color contains zero bytes.
- * Oversized or inactive stream packets are rejected. Only complete, fresh
- * frames reach the strip, with resize and preparation included in their age.
- */
-void NetManager::getUDPStream() {
-  yield();
-  if (!servingWebPages) {
-    if (effect != Effect::GlowWormWifi) udpFrames.reset();
-    udpFrames.drain([this](uint16_t &port, size_t &length) -> const char * {
-      // Read one byte beyond the maximum valid datagram to detect truncation.
-      const int len = UDP.readPacket(packet, sizeof(packet));
-      if (len < 0) return nullptr;
-      yield();
-      port = UDP.remotePort();
-      length = effect == Effect::GlowWormWifi ? size_t(len) : 0;
-      return packet;
-    }, prepareUdpFrame, showUdpFrame, []() -> uint32_t { return millis(); }, canShowUdpPair);
-
-    // If packet received...
-    int lenBroadcast = broadcastUDP.readPacket(packet, UDP_BR_MAX_BUFFER_SIZE - 1);
-    if (lenBroadcast < 0) {
-      lenBroadcast = 0;
-    }
-    packet[lenBroadcast] = '\0';
-    const char *dn = strstr(packet, DN);
-    const char *dnStatic = strstr(packet, DNStatic);
-    if (dn || dnStatic) {
-      const char *prefix = dnStatic ? DNStatic : DN;
-      const char *dname = packet + strlen(prefix);
-      if (!remoteIpForUdp.toString().equals(broadcastUDP.remoteIP().toString())
-        && ((strcmp(dname, deviceName.c_str()) == 0) || (strcmp(dname, microcontrollerIP.c_str()) == 0))) {
-        remoteIpForUdp = broadcastUDP.remoteIP();
-        Serial.println(F("-> Setting IP to use <-"));
-        Serial.println(remoteIpForUdp.toString());
-      }
-    }
-    else {
-#if defined(ESP8266)
-      if (!netManager.remoteIpForUdpBroadcast.isSet() || netManager.remoteIpForUdpBroadcast.toString().equals(
-        remoteIpForUdp.toString())) {
-#elif defined(ARDUINO_ARCH_ESP32)
-      if (netManager.remoteIpForUdpBroadcast.toString().equals(F("0.0.0.0")) || netManager.remoteIpForUdpBroadcast.
-        toString().equals(remoteIpForUdp.toString())) {
-#endif
-        if (strstr(packet, PING)) {
-          const char *broadCastAddress = packet + strlen(PING);
-          if (!remoteIpForUdpBroadcast.toString().equals(broadCastAddress)) {
-            remoteIpForUdpBroadcast.fromString(broadCastAddress);
-            Serial.println(F("-> Setting Broadcast IP to use <-"));
-            Serial.println(remoteIpForUdpBroadcast.toString());
-          }
-        }
-      }
-    }
-  }
-}
-
-#ifdef TARGET_GLOWWORMLUCIFERINFULL
-
-#if defined(ARDUINO_ARCH_ESP32)
-bool NetManager::isEthernetDeviceSupported(int device) {
-#if CONFIG_IDF_TARGET_ESP32
-  constexpr int rmiiPresetCount = 9;
-  if (device >= 1 && device <= rmiiPresetCount) return true;
-#endif
-  constexpr int spiPresetCount = 2;
-  return device >= spiStartIdx && device <= spiStartIdx + spiPresetCount;
-}
-
 namespace {
-constexpr char wifiDisabledKey[] = "wifiDisabled";
-bool ethernetOnly = false;
-
+/** Feeds the watchdog and starts MQTT and OTA once Ethernet has an IP address. */
 void maintainEthernetConnection() {
   static unsigned long lastWatchdogReset = 0;
   const unsigned long now = millis();
@@ -319,44 +75,7 @@ void maintainEthernetConnection() {
 }
 } // namespace
 
-/**
- * Loads saved segment layouts before strip initialization and applies Ethernet-only
- * preferences when the configured adapter and network settings are available.
- */
-void NetManager::loadNetworkPreferences() {
-  const JsonDocument settings = BootstrapManager::readLittleFS(F("setup.json"));
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  LedSegments::configured.read(settings[LedSegments::settingsKey]);
-#endif
-  const int device = settings[F("ethd")].as<int>();
-  ethernetOnly = settings[wifiDisabledKey] == true && isEthernetDeviceSupported(device);
-  if (!ethernetOnly || !WifiManager::isWifiConfigured()) return;
-
-  // Use the saved network configuration even if the build has default Wi-Fi credentials.
-  ethd = device;
-  if (ethd == spiStartIdx) {
-    mosi = settings[F("mosi")].as<int8_t>();
-    miso = settings[F("miso")].as<int8_t>();
-    sclk = settings[F("sclk")].as<int8_t>();
-    cs = settings[F("cs")].as<int8_t>();
-  }
-  deviceName = Helpers::getValue(settings[F("deviceName")]).substring(0, DEVICE_NAME_MAX_LEN);
-  microcontrollerIP = Helpers::getValue(settings[F("microcontrollerIP")]);
-  qsid = Helpers::getValue(settings[F("qsid")]);
-  qpass = Helpers::getValue(settings[F("qpass")]);
-  mqttIP = Helpers::getValue(settings[F("mqttIP")]);
-  mqttPort = Helpers::getValue(settings[F("mqttPort")]);
-  mqttuser = Helpers::getValue(settings[F("mqttuser")]);
-  mqttpass = Helpers::getValue(settings[F("mqttpass")]);
-  additionalParam = Helpers::getValue(settings[F("additionalParam")]);
-  const String savedOtaPassword = Helpers::getValue(settings[F("OTApass")]);
-  if (!savedOtaPassword.isEmpty()) OTApass = savedOtaPassword;
-}
-
-bool NetManager::wifiDisabled() {
-  return ethernetOnly;
-}
-
+/** Disables Wi-Fi, starts Ethernet with the saved IP settings and enables the watchdog. */
 void NetManager::startEthernetOnly() {
   WiFi.mode(WIFI_OFF);
 
@@ -432,6 +151,13 @@ void NetManager::manageDisconnections() {
 }
 
 /**
+ * MANAGE HARDWARE BUTTON
+ */
+void NetManager::manageHardwareButton() {
+  // no hardware button at the moment
+}
+
+/**
  * MQTT SUBSCRIPTIONS
  */
 void NetManager::manageQueueSubscription() {
@@ -463,7 +189,7 @@ void NetManager::swapTopicUnsubscribe() {
 }
 
 /**
- * Swap MQTT topi with the custom one
+ * Replaces the base topic in the MQTT routes used by this device.
  * @param customtopic custom MQTT topic to use, received by Firefly Luciferin
  */
 void NetManager::swapTopicReplace(const String& customtopic) {
@@ -495,378 +221,19 @@ void NetManager::swapTopicSubscribe() {
 }
 
 /**
- * Registers HTTP GET endpoints, including the cumulative UDP streaming counters.
+ * Execute the MQTT topic swap
+ * @param customtopic new topic to use
  */
-void NetManager::listenOnHttpGet() {
-  server.on(F("/"), []() {
-    stopUDP();
-    server.send_P(200, PSTR("text/html"), settingsPage, sizeof(settingsPage) - 1);
-    startUDP();
-  });
-  // Cumulative since boot. Reading the counters leaves the stream socket open.
-  server.on(F("/udpStats"), []() {
-    const auto &s = udpFrames.stats;
-    char data[224];
-    snprintf(data, sizeof(data),
-             "{\"packets\":%lu,\"received\":%lu,\"shown\":%lu,\"dropped\":%lu,"
-             "\"incomplete\":%lu,\"rejectedPackets\":%lu,\"limitHits\":%lu,\"expired\":%lu}",
-             (unsigned long)s.packets, (unsigned long)s.received, (unsigned long)s.shown,
-             (unsigned long)s.dropped, (unsigned long)s.incomplete,
-             (unsigned long)s.rejectedPackets, (unsigned long)s.limitHits, (unsigned long)s.expired);
-    server.send(200, F("application/json"), data);
-  });
-  server.on(F("/prefs"), [this]() {
-    // All fields are bounded (ffeffect clamped to FFEFFECT_MAX_LEN at every write site),
-    // so the fixed buffer cannot overflow: same style as the GlowWorm branch of sendStatus
-#ifdef NET_MANAGER_JSON_BUFFERS_ON_STACK
-    char jsonPrefs[512]{};
-#endif
-    size_t len = 0;
-    jsonAppend(jsonPrefs, sizeof(jsonPrefs), len,
-               "{\"VERSION\":\"%s\",\"cp\":\"%d,%d,%d\",\"toggle\":\"%s\",\"effect\":\"%s\","
-               "\"ffeffect\":\"%s\",\"whiteTemp\":\"%d\",\"brightness\":\"%d\",\"wifi\":\"%d\"",
-               VERSION, (int) ledManager.red, (int) ledManager.green, (int) ledManager.blue,
-               ledManager.stateOn ? "1" : "0", Globals::effectToString(effect),
-               ffeffect.c_str(), (int) whiteTempInUse, (int) brightness,
-               (int) BootstrapManager::getWifiQuality());
-    if (ethConnected) {
-      jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"eth\":\"1\"");
-    }
-    jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"framerate\":\"%.2f\",\"autosave\":\"%s\"",
-               maxFramerate(), autoSave ? "1" : "0");
-    if (Globals::isLdrEnabled()) {
-      jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"ldr\":\"%d\"", (int) Globals::ldrPercent());
-    }
-#if defined(ARDUINO_ARCH_ESP32)
-    // /prefs and the boot log report the numeric ESP-IDF esp_reset_reason_t value.
-    // Availability depends on the chip.
-    //  0 ESP_RST_UNKNOWN    Reset cause could not be determined
-    //  1 ESP_RST_POWERON    Power-on reset
-    //  2 ESP_RST_EXT        Reset through an external pin
-    //  3 ESP_RST_SW         Software restart via esp_restart()
-    //  4 ESP_RST_PANIC      Reset after an exception or panic
-    //  5 ESP_RST_INT_WDT    Interrupt watchdog timeout
-    //  6 ESP_RST_TASK_WDT   Task watchdog timeout
-    //  7 ESP_RST_WDT        Another watchdog triggered
-    //  8 ESP_RST_DEEPSLEEP  Wake from deep sleep
-    //  9 ESP_RST_BROWNOUT   Supply voltage dropped below the brownout threshold
-    // 10 ESP_RST_SDIO       Reset over SDIO
-    // 11 ESP_RST_USB        Reset by the USB peripheral
-    // 12 ESP_RST_JTAG       Reset via JTAG
-    // 13 ESP_RST_EFUSE      Reset due to an eFuse error
-    // 14 ESP_RST_PWR_GLITCH Power supply glitch detected
-    // 15 ESP_RST_CPU_LOCKUP CPU lockup due to a double exception
-    jsonAppend(jsonPrefs, sizeof(jsonPrefs), len,
-               ",\"resetReason\":%d,\"uptimeSeconds\":%lu",
-               static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(esp_timer_get_time() / 1000000));
-    const auto mqttWriteTimeouts = espClient.writeTimeouts();
-    if (mqttWriteTimeouts > 0) {
-      jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"mqttWriteTimeouts\":%lu",
-                 static_cast<unsigned long>(mqttWriteTimeouts));
-    }
-    // Internal chip temperature in Celsius; keep /prefs available if the sensor fails.
-    const float chipTemp = temperatureRead();
-    if (std::isfinite(chipTemp)) {
-      jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"temp\":\"%.2f\"", chipTemp);
-    } else {
-      jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"temp\":null");
-    }
-#endif
-    if (!mqttConnected && mqttIP.length() > 0) {
-      jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"mqttError\":\"1\"");
-    }
-    jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, "}");
-    server.send(200, F("application/json"), String(jsonPrefs));
-  });
-  server.on(F("/getLdr"), [this]() {
-#ifdef NET_MANAGER_JSON_BUFFERS_ON_STACK
-    char jsonPrefs[512]{};
-#endif
-    size_t len = 0;
-    bool ok = jsonAppend(jsonPrefs, sizeof(jsonPrefs), len,
-                         "{\"ldrEnabled\":\"%s\",\"ldrInterval\":\"%d\",\"ldrTurnOff\":\"%s\","
-                         "\"ldrMin\":\"%d\",\"relayPin\":\"%d\",\"relInv\":\"%s\",\"sbPin\":\"%d\","
-                         "\"ldrPin\":\"%d\",\"ledBuiltin\":\"%d\",\"ldrMax\":\"%d\"",
-                         ldrEnabled ? "1" : "0", (int) ldrInterval,
-                         ldrTurnOff ? "1" : "0", (int) ldrMin, (int) relayPin,
-                         relInv ? "1" : "0", (int) sbPin, (int) ldrPin, (int) ledBuiltin,
-                         ldrEnabled ? Globals::ldrPercent() : 0);
-    if (ok && !mqttConnected && mqttIP.length() > 0) {
-      ok = jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, ",\"mqttError\":\"1\"");
-    }
-    if (ok) {
-      ok = jsonAppend(jsonPrefs, sizeof(jsonPrefs), len, "}");
-    }
-    if (ok) {
-      server.send(200, F("application/json"), String(jsonPrefs));
-    } else {
-      server.send(500, F("application/json"), String("{\"error\":\"buffer overflow\"}"));
-    }
-  });
-  server.on(F("/setldr"), []() {
-    stopUDP();
-    server.send_P(200, PSTR("text/html"), setLdrPage, sizeof(setLdrPage) - 1);
-    startUDP();
-  });
-  server.on(F("/setAutoSave"), []() {
-    stopUDP();
-    autoSave = server.arg(F("autosave")).toInt();
-    JsonDocument asDoc;
-    asDoc[F("autosave")] = autoSave;
-    BootstrapManager::writeToLittleFS(asDoc, AUTO_SAVE_FILENAME);
-    delay(20);
-    server.send(200, F("text/html"), F("Stored"));
-    startUDP();
-  });
-  server.on(F("/ldr"), []() {
-    httpCallback(processLDR);
-  });
-  server.on(("/" + netManager.lightSetTopic).c_str(), []() {
-    httpCallback(nullptr);
-    setLeds();
-    setColor();
-  });
-  server.on(F("/set"), []() {
-    httpCallback(nullptr);
-    setLeds();
-    setColor();
-  });
-  server.on(("/" + netManager.cmndReboot).c_str(), []() {
-    httpCallback(processGlowWormLuciferinRebootCmnd);
-  });
-  server.on(("/" + netManager.updateStateTopic).c_str(), []() {
-    httpCallback(processUpdate);
-  });
-  server.on(("/" + netManager.unsubscribeTopic).c_str(), []() {
-    httpCallback(processUnSubscribeStream);
-  });
-  server.on(("/" + netManager.firmwareConfigTopic).c_str(), []() {
-    httpCallback(processFirmwareConfig);
-  });
-  server.on(F("/setip"), [this]() {
-    httpCallback(processSetIp);
-  });
-#ifdef GLOW_WORM_MATTER
-  MatterManager::registerHttpHandlers();
-#endif
-  server.onNotFound([]() {
-    server.send(404, F("text/plain"), ("Glow Worm Luciferin: Uri not found ") + server.uri());
-  });
-  manageAPSetting(false);
-
-  server.begin();
+void NetManager::executeMqttSwap(const String& customtopic) {
+  Serial.println("Swapping topic=" + customtopic);
+  netManager.topicInUse = customtopic;
+  swapTopicUnsubscribe();
+  swapTopicReplace(customtopic);
+  swapTopicSubscribe();
 }
 
 /**
- * Registers the setup form, settings readback and save/reboot handlers.
- * Reports segment layouts and GPIO choices for controllers with parallel output.
- * @param isSettingRoot serve the offline provisioning page at the root URL
- */
-void NetManager::manageAPSetting(bool isSettingRoot) {
-  if (isSettingRoot) {
-    server.on(F("/"), []() {
-      server.send_P(200, PSTR("text/html"), setSettingsPageOffline, sizeof(setSettingsPageOffline) - 1);
-    });
-  }
-  else {
-    server.on(F("/setsettings"), []() {
-      stopUDP();
-      server.send_P(200, PSTR("text/html"), setSettingsPage, sizeof(setSettingsPage) - 1);
-      startUDP();
-    });
-  }
-  server.on(F("/getsettings"), []() {
-    stopUDP();
-    String prefsData;
-    prefsData.reserve(200);
-    prefsData = F("{\"deviceName\":\"");
-    prefsData += deviceName;
-    prefsData += F("\",\"dhcp\":\"");
-    prefsData += dhcpInUse;
-    prefsData += F("\",\"ip\":\"");
-    prefsData += microcontrollerIP;
-    prefsData += F("\",\"dhcp\":\"");
-    prefsData += dhcpInUse;
-    prefsData += F("\",\"ethd\":\"");
-    prefsData += ethd;
-    prefsData += F("\"");
-#if defined(ARDUINO_ARCH_ESP32)
-    prefsData += wifiDisabled() ? F(",\"wifiDisabled\":true") : F(",\"wifiDisabled\":false");
-#if CONFIG_IDF_TARGET_ESP32
-    prefsData += F(",\"ethRmii\":true");
-#else
-    prefsData += F(",\"ethRmii\":false");
-#endif
-#endif
-    prefsData += F(",\"mqttuser\":\"");
-    prefsData += mqttuser;
-    prefsData += F("\",\"mqttIp\":\"");
-    prefsData += mqttIP;
-    prefsData += F("\",\"mqttpass\":\"");
-    prefsData += mqttpass;
-    prefsData += F("\",\"mqttPort\":\"");
-    prefsData += mqttPort;
-    prefsData += F("\",\"mqttTopic\":\"");
-    prefsData += netManager.topicInUse;
-    prefsData += F("\",\"lednum\":\"");
-    prefsData += ledManager.dynamicLedNum;
-    prefsData += F("\",\"gpio\":\"");
-    prefsData += gpioInUse;
-    prefsData += F("\",\"gpioClock\":\"");
-    prefsData += gpioClockInUse;
-    prefsData += F("\",\"colorMode\":\"");
-    prefsData += colorMode;
-    prefsData += F("\",\"colorOrder\":\"");
-    prefsData += colorOrder;
-    prefsData += F("\",\"br\":\"");
-    prefsData += baudRateInUse;
-    prefsData += F("\",\"ssid\":\"");
-    prefsData += qsid.c_str();
-    if (!mqttConnected && mqttIP.length() > 0) {
-      prefsData += F("\",\"mqttError\":\"");
-      prefsData += !mqttConnected;
-    }
-#if defined(ARDUINO_ARCH_ESP32)
-    if (ethd >= spiStartIdx) {
-      if (ethd == spiStartIdx) {
-        prefsData += F("\",\"mosi\":\"");
-        prefsData += mosi;
-        prefsData += F("\",\"miso\":\"");
-        prefsData += miso;
-        prefsData += F("\",\"sclk\":\"");
-        prefsData += sclk;
-        prefsData += F("\",\"cs\":\"");
-        prefsData += cs;
-      }
-    }
-#endif
-    prefsData += '"';
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-    JsonDocument layout;
-    LedSegments::configured.write(layout);
-    prefsData += F(",\"segments\":");
-    String rows;
-    serializeJson(layout[LedSegments::settingsKey], rows);
-    prefsData += rows;
-    prefsData += F(",\"segmentPins\":[");
-    bool firstPin = true;
-    for (int pin = 0; pin < SOC_GPIO_PIN_COUNT; ++pin) {
-      if (!LedSegments::selectable(pin)) continue;
-      if (!firstPin) prefsData += ',';
-      prefsData += pin;
-      firstPin = false;
-    }
-    prefsData += ']';
-#if CONFIG_IDF_TARGET_ESP32
-    LedSegments::writeRmiiPins(layout.to<JsonArray>());
-    serializeJson(layout, rows);
-    prefsData += F(",\"rmiiPins\":");
-    prefsData += rows;
-#endif
-#endif
-#ifdef GLOW_WORM_MATTER
-    prefsData += F(",\"matter\":true");
-#endif
-    prefsData += '}';
-    server.send(200, F("application/json"), prefsData);
-    startUDP();
-  });
-  server.on(F("/setting"), []() {
-    stopUDP();
-    bootstrapManager.jsonDoc.clear();
-    String payload = server.arg(F("payload"));
-    bootstrapManager.parseHttpMsg(payload, payload.length());
-    if (!processFirmwareConfigWithReboot()) startUDP();
-  });
-}
-
-/**
- * Set color
- */
-void NetManager::setColor() {
-  if (ledManager.stateOn) {
-    LedManager::setColor(map(ledManager.red, 0, 255, 0, brightness), map(ledManager.green, 0, 255, 0, brightness),
-                         map(ledManager.blue, 0, 255, 0, brightness));
-  }
-  else {
-    LedManager::setColor(0, 0, 0);
-  }
-}
-
-/**
- * Set LEDs state, used by HTTP and MQTT requests
- */
-void NetManager::setLeds() {
-  setLeds(bootstrapManager.jsonDoc);
-}
-
-void NetManager::setLeds(JsonDocument &command) {
-  String requestedEffect = command[F("effect")];
-  ffeffect = command[F("effect")].as<String>().substring(0, FFEFFECT_MAX_LEN);
-  if (requestedEffect == F("GlowWormWifi") || requestedEffect.indexOf("Music") > -1 || requestedEffect.indexOf("Bias") > -1) {
-    command[F("effect")].set(F("GlowWormWifi"));
-    requestedEffect = "GlowWormWifi";
-  }
-  processJson(command);
-  if (mqttIP.length() > 0) {
-    if (requestedEffect == F("GlowWormWifi")) {
-      BootstrapManager::publish(netManager.effectToFw.c_str(), ffeffect.c_str(), false);
-    }
-    else {
-      if (ledManager.stateOn) {
-        BootstrapManager::publish(netManager.effectToFw.c_str(), ffeffect.c_str(), false);
-      }
-      else {
-        BootstrapManager::publish(netManager.effectToFw.c_str(), OFF_CMD.c_str(), false);
-      }
-      framerate = framerateCounter = 0;
-    }
-  }
-  else {
-#if defined(ESP8266)
-    if (netManager.remoteIpForUdp.isSet()) {
-#elif defined(ARDUINO_ARCH_ESP32)
-    if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
-#endif
-      if (requestedEffect == F("GlowWorm") || requestedEffect == F("GlowWormWifi")) {
-        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, ffeffect.c_str());
-      }
-      else {
-        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, F("{\"state\":\"ON\",\"startStopInstances\":\"STOP\"}"));
-        framerate = framerateCounter = 0;
-      }
-    }
-  }
-}
-
-/**
- * Stop UDP broadcast while serving pages
- */
-void NetManager::stopUDP() {
-  udpFrames.reset();
-  netManager.UDP.stop();
-  netManager.servingWebPages = true;
-  delay(10);
-}
-
-/*
- * Start UDP broadcast while serving pages
- */
-void NetManager::startUDP() {
-  delay(10);
-  netManager.servingWebPages = false;
-  netManager.UDP.begin(UDP_PORT);
-}
-
-/**
- * MANAGE HARDWARE BUTTON
- */
-void NetManager::manageHardwareButton() {
-  // no hardware button at the moment
-}
-
-/**
- * START CALLBACK
+ * Dispatches an MQTT stream frame or device command and updates the strip.
  * @param topic MQTT topic
  * @param payload MQTT payload
  * @param length MQTT message length
@@ -906,21 +273,6 @@ void NetManager::callback(char* topic, byte* payload, unsigned int length) {
       LedManager::setColor(0, 0, 0);
     }
   }
-}
-
-/**
- * Execute callback from HTTP payload
- * @param callback to execute using HTTP payload
- */
-void NetManager::httpCallback(bool (*callback)()) {
-  bootstrapManager.jsonDoc.clear();
-  String payload = server.arg(F("payload"));
-  bootstrapManager.parseHttpMsg(payload, payload.length());
-  if (callback != nullptr) {
-    callback();
-    netManager.setColor();
-  }
-  server.send(200, F("text/plain"), F("OK"));
 }
 
 /**
@@ -978,266 +330,8 @@ void NetManager::fromMqttStreamToStrip(char* payload) {
 }
 
 /**
- * Validates LED segments against the proposed network settings, replaces
- * setup.json and schedules a reboot.
- * The segment array is optional so clients with single-strip controls preserve saved layouts.
- * @return false with an HTTP error on invalid settings or a failed write
- */
-bool NetManager::processFirmwareConfigWithReboot() {
-  String deviceName = bootstrapManager.jsonDoc[F("deviceName")];
-  String microcontrollerIP = bootstrapManager.jsonDoc[F("microcontrollerIP")];
-  String mqttCheckbox = bootstrapManager.jsonDoc[F("mqttCheckbox")];
-  String setSsid = bootstrapManager.jsonDoc[F("ssid")];
-  String setEthd = bootstrapManager.jsonDoc[F("ethd")];
-
-#if defined(ESP8266)
-  setEthd = -1;
-#endif
-  String wifipwd = bootstrapManager.jsonDoc[F("wifipwd")];
-  String mqttIP = bootstrapManager.jsonDoc[F("mqttIP")];
-  String mqttPort = bootstrapManager.jsonDoc[F("mqttPort")];
-  String mqttTopic = bootstrapManager.jsonDoc[F("mqttTopic")];
-  String mqttuser = bootstrapManager.jsonDoc[F("mqttuser")];
-  String mqttpass = bootstrapManager.jsonDoc[F("mqttpass")];
-  String additionalParam = bootstrapManager.jsonDoc[F("additionalParam")];
-  String gpioClockParam = bootstrapManager.jsonDoc[F("gpioClock")];
-  String colorModeParam = bootstrapManager.jsonDoc[F("colorMode")];
-  String colorOrderParam = bootstrapManager.jsonDoc[F("colorOrder")];
-  String lednum = bootstrapManager.jsonDoc[F("lednum")];
-  String br = bootstrapManager.jsonDoc[F("br")];
-  JsonDocument doc;
-  if (deviceName.length() > 0 &&
-    ((mqttCheckbox == "false") || (mqttIP.length() > 0 && mqttPort.length() > 0 && mqttTopic.length() > 0))) {
-    if (microcontrollerIP.length() == 0) {
-      microcontrollerIP = "DHCP";
-    }
-    doc[F("ethd")] = bootstrapManager.jsonDoc[F("ethd")].isNull() ? String(ethd) : setEthd;
-
-#if defined(ARDUINO_ARCH_ESP32)
-    const int device = doc[F("ethd")].as<int>();
-    if (device > 0 && !isEthernetDeviceSupported(device)) {
-      server.sendHeader(F("Access-Control-Allow-Origin"), "*");
-      server.send(400, F("text/plain"), F("Error: unsupported Ethernet device."));
-      return false;
-    }
-    const JsonVariantConst disableWifi = bootstrapManager.jsonDoc[wifiDisabledKey];
-    doc[wifiDisabledKey] = device > 0 && (disableWifi | wifiDisabled());
-    if (device == spiStartIdx) {
-      const auto &request = bootstrapManager.jsonDoc;
-      doc[F("mosi")] = request[F("mosi")].isNull() ? mosi : request[F("mosi")].as<int>();
-      doc[F("miso")] = request[F("miso")].isNull() ? miso : request[F("miso")].as<int>();
-      doc[F("sclk")] = request[F("sclk")].isNull() ? sclk : request[F("sclk")].as<int>();
-      doc[F("cs")] = request[F("cs")].isNull() ? cs : request[F("cs")].as<int>();
-    }
-#endif
-
-    doc[F("deviceName")] = deviceName.substring(0, DEVICE_NAME_MAX_LEN);
-    doc[F("microcontrollerIP")] = microcontrollerIP;
-    doc[F("qsid")] = setSsid.isEmpty() ? qsid : setSsid;
-    doc[F("qpass")] = wifipwd.isEmpty() ? qpass : wifipwd;
-    doc[F("OTApass")] = OTApass;
-    if (mqttCheckbox.equals("true")) {
-      doc[F("mqttIP")] = mqttIP;
-      doc[F("mqttPort")] = mqttPort;
-      doc[F("mqttTopic")] = mqttTopic;
-      doc[F("mqttuser")] = mqttuser;
-      doc[F("mqttpass")] = mqttpass;
-    }
-    else {
-      doc[F("mqttIP")] = "";
-      doc[F("mqttPort")] = "";
-      doc[F("mqttTopic")] = "";
-      doc[F("mqttuser")] = "";
-      doc[F("mqttpass")] = "";
-    }
-    doc[F("additionalParam")] = !bootstrapManager.jsonDoc[F("additionalParam")].isNull()
-                                  ? additionalParam
-                                  : String(gpioInUse);
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-    LedSegments layout = LedSegments::configured;
-    const JsonVariantConst rows = bootstrapManager.jsonDoc[LedSegments::settingsKey];
-    if (!rows.isNull()) {
-      const int primary = doc[F("additionalParam")].as<int>();
-      const int total = lednum.toInt();
-      const bool parsed = layout.read(rows);
-      layout.outputs[0].gpio = primary;
-      if (!parsed || (layout.count > 1 && (primary < 0 || primary >= GPIO_DISABLED ||
-          total < 1 || total > UINT16_MAX || !layout.valid(total, doc.as<JsonObjectConst>())))) {
-        server.send(400, F("text/plain"), F("Invalid LED segment configuration."));
-        return false;
-      }
-    }
-    layout.write(doc);
-#endif
-  }
-  else {
-    server.sendHeader(F("Access-Control-Allow-Origin"), "*");
-    server.send(404, F("text/plain"), F("Error: missing required fields."));
-    return false;
-  }
-
-  // Keep the previous network configuration if the new one cannot be written.
-  File jsonFile = LittleFS.open("/setup.tmp", FILE_WRITE);
-  const bool written = jsonFile && !doc.overflowed() && serializeJson(doc, jsonFile) == measureJson(doc);
-  jsonFile.close();
-  server.sendHeader(F("Access-Control-Allow-Origin"), "*");
-  if (!written || !LittleFS.rename("/setup.tmp", "/setup.json")) {
-    LittleFS.remove("/setup.tmp");
-    server.send(500, F("text/plain"), F("Error: could not save network settings."));
-    return false;
-  }
-  server.send(200, F("text/plain"), F("Success: rebooting the microcontroller using your credentials."));
-  delay(DELAY_200);
-  if (!bootstrapManager.jsonDoc[F("lednum")].isNull()) {
-    delay(DELAY_200);
-    Serial.println(F("Saving lednum"));
-    LedManager::setNumLed(lednum.toInt());
-  }
-  if (!bootstrapManager.jsonDoc[F("additionalParam")].isNull()) {
-    delay(DELAY_200);
-    Serial.println(F("Saving gpio"));
-    Globals::setGpio(additionalParam.toInt());
-  }
-  if (!bootstrapManager.jsonDoc[F("gpioClock")].isNull()) {
-    delay(DELAY_200);
-    Serial.println(F("Saving gpio clock"));
-    Globals::setGpioClock(gpioClockParam.toInt());
-  }
-  delay(DELAY_200);
-  JsonDocument topicDoc;
-  topicDoc[netManager.MQTT_PARAM] = mqttTopic;
-  BootstrapManager::writeToLittleFS(topicDoc, netManager.TOPIC_FILENAME);
-  if (!bootstrapManager.jsonDoc[F("colorMode")].isNull()) {
-    delay(DELAY_200);
-    ledManager.setColorMode(colorModeParam.toInt());
-  }
-  delay(DELAY_200);
-  if (!bootstrapManager.jsonDoc[F("colorOrder")].isNull()) {
-    ledManager.setColorOrder(colorOrderParam.toInt());
-    delay(DELAY_200);
-  }
-  if (!bootstrapManager.jsonDoc[F("br")].isNull()) {
-    Globals::setBaudRateInUse(br.toInt());
-    Globals::setBaudRate(baudRateInUse);
-  }
-  delay(DELAY_200);
-#if defined(ARDUINO_ARCH_ESP32)
-  if (ethd > 0 && ethd != -1) {
-    EthManager::deallocateEthernetPins(ethd);
-  }
-#endif
-  if (!bootstrapManager.jsonDoc[F("of")].isNull()) {
-    Helpers::restart();
-  }
-  else {
-    Helpers::safeRestart();
-  }
-  return true;
-}
-
-/**
- * Process Firmware Configuration sent from Firefly Luciferin
- * @param json StaticJsonDocument
- * @return true if message is correctly processed
- */
-bool NetManager::processFirmwareConfig() {
-  if (bootstrapManager.jsonDoc["MAC"].is<JsonVariant>()) {
-    String macToUpdate = bootstrapManager.jsonDoc["MAC"];
-    Serial.println(macToUpdate);
-    if (macToUpdate == MAC) {
-      // GPIO
-      if (bootstrapManager.jsonDoc[GPIO_PARAM].is<JsonVariant>()) {
-        int gpioFromConfig = bootstrapManager.jsonDoc[GPIO_PARAM];
-        if (gpioInUse != gpioFromConfig) {
-          Globals::setGpio(gpioFromConfig);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // GPIO CLOCK
-      if (bootstrapManager.jsonDoc[GPIO_CLOCK_PARAM].is<JsonVariant>()) {
-        int gpioClockFromConfig = bootstrapManager.jsonDoc[GPIO_CLOCK_PARAM];
-        if (gpioClockInUse != gpioClockFromConfig) {
-          Globals::setGpioClock(gpioClockFromConfig);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // COLOR_MODE
-      if (bootstrapManager.jsonDoc[ledManager.COLOR_MODE_PARAM].is<JsonVariant>()) {
-        int colorModeParam = bootstrapManager.jsonDoc[ledManager.COLOR_MODE_PARAM];
-        if (colorMode != colorModeParam) {
-          colorMode = colorModeParam;
-          ledManager.setColorMode(colorMode);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // COLOR_ORDER
-      if (bootstrapManager.jsonDoc[ledManager.COLOR_ORDER_PARAM].is<JsonVariant>()) {
-        int colorOrderParam = (int)bootstrapManager.jsonDoc[ledManager.COLOR_ORDER_PARAM];
-        if (colorOrder != colorOrderParam) {
-          colorOrder = colorOrderParam;
-          ledManager.setColorOrder(colorOrder);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // LDR_PIN_PARAM
-      if (bootstrapManager.jsonDoc[ledManager.LDR_PIN_PARAM].is<JsonVariant>()) {
-        int ldrPinParam = (int)bootstrapManager.jsonDoc[ledManager.LDR_PIN_PARAM];
-        if (ldrPin != ldrPinParam) {
-          ldrPin = ldrPinParam;
-          ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // RELAY_PIN_PARAM
-      if (bootstrapManager.jsonDoc[ledManager.RELAY_PIN_PARAM].is<JsonVariant>()) {
-        int relayPinParam = (int)bootstrapManager.jsonDoc[ledManager.RELAY_PIN_PARAM];
-        if (relayPin != relayPinParam) {
-          relayPin = relayPinParam;
-          ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // INVERTED RELAY
-      if (bootstrapManager.jsonDoc[ledManager.RELAY_INV_PARAM].is<JsonVariant>()) {
-        bool relayInvParam = bootstrapManager.jsonDoc[ledManager.RELAY_INV_PARAM];
-        if (relInv != relayInvParam) {
-          relInv = relayInvParam;
-          ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // SB_PIN_PARAM
-      if (bootstrapManager.jsonDoc[ledManager.SB_PIN_PARAM].is<JsonVariant>()) {
-        int sbrPinParam = (int)bootstrapManager.jsonDoc[ledManager.SB_PIN_PARAM];
-        if (sbPin != sbrPinParam) {
-          sbPin = sbrPinParam;
-          ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // BUILTIN LED
-      if (bootstrapManager.jsonDoc[ledManager.LED_BUILTIN_PARAM].is<JsonVariant>()) {
-        int ledBiParam = (int)bootstrapManager.jsonDoc[ledManager.LED_BUILTIN_PARAM];
-        if (ledBuiltin != ledBiParam) {
-          ledBuiltin = ledBiParam;
-          ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
-          ledManager.reinitLEDTriggered = true;
-        }
-      }
-      // Reinit LEDs if a pin/mode change was requested
-      if (ledManager.reinitLEDTriggered) {
-        ledManager.reinitLEDTriggered = false;
-        ledManager.initLeds();
-      }
-    }
-  }
-  return true;
-}
-
-/**
- * Unsubscribe from the stream topic, we will use a specific topic for this instance
- * @param json StaticJsonDocument
- * @return true if message is correctly processed
+ * Switches to the instance stream topic and powers the strip for the selected manager.
+ * @return true even when the request targets a different device
  */
 bool NetManager::processUnSubscribeStream() {
   if (bootstrapManager.jsonDoc["instance"].is<JsonVariant>()) {
@@ -1256,14 +350,93 @@ bool NetManager::processUnSubscribeStream() {
 }
 
 /**
- * Process JSON message
- * @param json StaticJsonDocument
- * @return true if message is correctly processed
+* Handle web server for the upgrade process
+* @return true if message is correctly processed
+*/
+bool NetManager::processMqttUpdate() {
+  if (bootstrapManager.jsonDoc[F("update")].is<JsonVariant>()) {
+    return processUpdate();
+  }
+  return true;
+}
+
+/**
+ * Applies the current on/off state and brightness to the strip.
+ */
+void NetManager::setColor() {
+  if (ledManager.stateOn) {
+    LedManager::setColor(map(ledManager.red, 0, 255, 0, brightness), map(ledManager.green, 0, 255, 0, brightness),
+                         map(ledManager.blue, 0, 255, 0, brightness));
+  }
+  else {
+    LedManager::setColor(0, 0, 0);
+  }
+}
+
+/**
+ * Set LEDs state, used by HTTP and MQTT requests
+ */
+void NetManager::setLeds() {
+  setLeds(bootstrapManager.jsonDoc);
+}
+
+/**
+ * Normalizes streaming effects, applies the command and notifies Firefly via MQTT or UDP.
+ * @param command mutable lighting request whose effect may be mapped to GlowWormWifi
+ */
+void NetManager::setLeds(JsonDocument &command) {
+  String requestedEffect = command[F("effect")];
+  ffeffect = command[F("effect")].as<String>().substring(0, FFEFFECT_MAX_LEN);
+  if (requestedEffect == F("GlowWormWifi") || requestedEffect.indexOf("Music") > -1 || requestedEffect.indexOf("Bias") > -1) {
+    command[F("effect")].set(F("GlowWormWifi"));
+    requestedEffect = "GlowWormWifi";
+  }
+  processJson(command);
+  if (mqttIP.length() > 0) {
+    if (requestedEffect == F("GlowWormWifi")) {
+      BootstrapManager::publish(netManager.effectToFw.c_str(), ffeffect.c_str(), false);
+    }
+    else {
+      if (ledManager.stateOn) {
+        BootstrapManager::publish(netManager.effectToFw.c_str(), ffeffect.c_str(), false);
+      }
+      else {
+        BootstrapManager::publish(netManager.effectToFw.c_str(), OFF_CMD.c_str(), false);
+      }
+      framerate = framerateCounter = 0;
+    }
+  }
+  else {
+#if defined(ESP8266)
+    if (netManager.remoteIpForUdp.isSet()) {
+#elif defined(ARDUINO_ARCH_ESP32)
+    if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
+#endif
+      if (requestedEffect == F("GlowWorm") || requestedEffect == F("GlowWormWifi")) {
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, ffeffect.c_str());
+      }
+      else {
+        netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, F("{\"state\":\"ON\",\"startStopInstances\":\"STOP\"}"));
+        framerate = framerateCounter = 0;
+      }
+    }
+  }
+}
+
+/**
+ * Applies the last command parsed by the bootstrap manager.
+ * @return result of processing the shared JSON document
  */
 bool NetManager::processJson() {
   return processJson(bootstrapManager.jsonDoc);
 }
 
+/**
+ * Refreshes the activity timer and applies matching state, color and effect changes.
+ * Saves changed settings when autosave is enabled.
+ * @param command parsed device command
+ * @return true even when the MAC filter excludes this device
+ */
 bool NetManager::processJson(JsonDocument &command) {
   ledManager.lastLedUpdate = millis();
   boolean skipMacCheck = ((command["MAC"].is<JsonVariant>() && command["MAC"] == MAC)
@@ -1338,8 +511,68 @@ bool NetManager::processJson(JsonDocument &command) {
 }
 
 /**
- * Send microcontroller state
- * For debug: ESP.getFreeHeap() ESP.getHeapFragmentation() ESP.getMaxFreeBlockSize()
+ * Reports the off state and requests a safe restart for an OFF command.
+ * @return true if control returns to the caller
+ */
+bool NetManager::processGlowWormLuciferinRebootCmnd() {
+  if (bootstrapManager.jsonDoc[VALUE] == OFF_CMD) {
+    ledManager.stateOn = false;
+    sendStatus();
+    delay(DELAY_1500);
+    Helpers::safeRestart();
+  }
+  return true;
+}
+
+/**
+ * Append formatted data to a fixed JSON buffer
+ * @param buf destination buffer
+ * @param size buffer size
+ * @param len current payload length (updated on success)
+ * @param fmt printf-style format
+ * @return false on a formatting error or truncation, leaving len unchanged
+ */
+bool NetManager::jsonAppend(char *buf, size_t size, size_t &len, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf + len, size - len, fmt, ap);
+  va_end(ap);
+  if (n < 0 || (size_t) n >= size - len) {
+    return false;
+  }
+  len += (size_t) n;
+  return true;
+}
+
+/**
+ * Highest framerate between the UDP and the serial counters
+ * @return max framerate
+ */
+float NetManager::maxFramerate() {
+  return framerate > framerateSerial ? framerate : framerateSerial;
+}
+
+/**
+ * Compute the subnet broadcast so this device can announce itself before receiving Firefly's discovery PING.
+ * @return Broadcast address or an empty address if the IP or subnet is unavailable
+ */
+static IPAddress localDiscoveryBroadcast() {
+#if defined(ARDUINO_ARCH_ESP32)
+  IPAddress localIp = ethConnected ? ETH.localIP() : WiFi.localIP();
+  IPAddress subnet = ethConnected ? ETH.subnetMask() : WiFi.subnetMask();
+#else
+  IPAddress localIp = WiFi.localIP();
+  IPAddress subnet = WiFi.subnetMask();
+#endif
+  if (localIp[0] == 0 || subnet[0] == 0) {
+    return IPAddress();
+  }
+  return IPAddress(localIp[0] | ~subnet[0], localIp[1] | ~subnet[1],
+                   localIp[2] | ~subnet[2], localIp[3] | ~subnet[3]);
+}
+
+/**
+ * Sends device status via MQTT or UDP and schedules the status LED indication.
  */
 void NetManager::sendStatus() {
   // Skip JSON framework for lighter processing during the stream
@@ -1444,194 +677,6 @@ void NetManager::sendStatus() {
   }
   // Built in led triggered
   ledTriggered = true;
-}
-
-/**
-* Handle web server for the upgrade process
-* @return true if message is correctly processed
-*/
-bool NetManager::processMqttUpdate() {
-  if (bootstrapManager.jsonDoc[F("update")].is<JsonVariant>()) {
-    return processUpdate();
-  }
-  return true;
-}
-
-/**
- * Handle web server for the upgrade process
- * @return true if message is correctly processed
- */
-bool NetManager::processUpdate() {
-  Serial.println(F("Starting web server"));
-  server.on(
-    "/update",
-    HTTP_POST,
-    []() {
-    },
-    []() {
-      HTTPUpload &upload = server.upload();
-#if defined(ARDUINO_ARCH_ESP32)
-      esp_task_wdt_reset();
-#endif
-      if (upload.status == UPLOAD_FILE_START) {
-        String contentLength = server.header("Content-Length");
-        updateSize = 480000; // unknown for ESP8266
-#if defined(ARDUINO_ARCH_ESP32)
-        updateSize = UPDATE_SIZE_UNKNOWN;
-#endif
-        updateSize = contentLength.length() > 0 ? contentLength.toInt() : updateSize;
-        Serial.printf("Update start: %s\n", upload.filename.c_str());
-        if (!Update.begin(updateSize)) {
-          Update.printError(Serial);
-          server.send(500, "text/plain", "Update begin failed");
-        }
-      } else if (upload.status == UPLOAD_FILE_WRITE) {
-#if defined(ARDUINO_ARCH_ESP32)
-        esp_task_wdt_reset();
-#endif
-        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-          Update.printError(Serial);
-        }
-      } else if (upload.status == UPLOAD_FILE_END) {
-        server.sendHeader("Connection", "close");
-        bool ok = Update.end(true);
-        if (ok) {
-          Serial.printf("Update success: %u bytes\n", upload.totalSize);
-          server.send(200, "text/plain", "OK");
-        } else {
-          Update.printError(Serial);
-          server.send(500, "text/plain", "KO");
-        }
-#if defined(ARDUINO_ARCH_ESP32)
-        server.client().clear();
-        esp_task_wdt_reset();
-#endif
-        if (ok) {
-          if (mqttIP.length() > 0) {
-            BootstrapManager::publish(
-              netManager.updateResultStateTopic.c_str(),
-              deviceName.c_str(),
-              false
-            );
-          } else {
-#if defined(ESP8266)
-            if (netManager.remoteIpForUdp.isSet()) {
-#elif defined(ARDUINO_ARCH_ESP32)
-            if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
-#endif
-              netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, deviceName.c_str());
-            }
-          }
-        }
-        delay(DELAY_200);
-        Helpers::safeRestart();
-      }
-    }
-  );
-  server.begin();
-  Serial.println(F("Web server started"));
-  firmwareUpgrade = true;
-  return true;
-}
-
-
-/**
- * Reboot the microcontroller
- * @param json StaticJsonDocument
- * @return true if message is correctly processed
- */
-bool NetManager::processGlowWormLuciferinRebootCmnd() {
-  if (bootstrapManager.jsonDoc[VALUE] == OFF_CMD) {
-    ledManager.stateOn = false;
-    sendStatus();
-    delay(DELAY_1500);
-    Helpers::safeRestart();
-  }
-  return true;
-}
-
-/**
- * Process IP for static IP routing
- * @return true if message is correctly processed
- */
-bool NetManager::processSetIp() {
-  stopUDP();
-  String ip = server.arg(F("payload"));
-  netManager.remoteIpForUdpBroadcast.fromString(ip);
-  netManager.remoteIpForUdp.fromString(ip);
-  Serial.println(F("-> Setting IP to use via TCP <-"));
-  Serial.println(netManager.remoteIpForUdpBroadcast.toString());
-  delay(DELAY_500);
-  startUDP();
-  return true;
-}
-
-/**
- * Process LDR settings
- * @return true if message is correctly processed
- */
-bool NetManager::processLDR() {
-  if (bootstrapManager.jsonDoc[F("ldrEnabled")].is<JsonVariant>()) {
-    stopUDP();
-    String ldrEnabledMqtt = bootstrapManager.jsonDoc[F("ldrEnabled")];
-    String ldrTurnOffMqtt = bootstrapManager.jsonDoc[F("ldrTurnOff")];
-    String ldrIntervalMqtt = bootstrapManager.jsonDoc[F("ldrInterval")];
-    String ldrMinMqtt = bootstrapManager.jsonDoc[F("ldrMin")];
-    String ldrActionMqtt = bootstrapManager.jsonDoc[F("ldrAction")];
-    String rPin = bootstrapManager.jsonDoc[F("relayPin")];
-    String rInvStr = bootstrapManager.jsonDoc[F("relInv")];
-    String sPin = bootstrapManager.jsonDoc[F("sbPin")];
-    String lPin = bootstrapManager.jsonDoc[F("ldrPin")];
-    String ledBi = bootstrapManager.jsonDoc[F("ledBuiltin")];
-    relInv = rInvStr == "true";
-    ldrEnabled = ldrEnabledMqtt == "true";
-    ldrTurnOff = ldrTurnOffMqtt == "true";
-    ldrInterval = ldrIntervalMqtt.toInt();
-    ldrMin = ldrMinMqtt.toInt();
-    if (ldrActionMqtt.toInt() == 2 && ldrPin != GPIO_DISABLED &&
-        (lPin.isEmpty() || lPin.toInt() != GPIO_DISABLED)) {
-      ldrDivider = ldrValue > 0 ? ldrValue : 1;
-      ledManager.setLdr(ldrDivider);
-      delay(DELAY_500);
-    }
-    else if (ldrActionMqtt.toInt() == 3) {
-      ldrDivider = LDR_DIVIDER;
-      ledManager.setLdr(-1);
-      delay(DELAY_500);
-    }
-    ledManager.setLdr(ldrEnabledMqtt == "true", ldrTurnOffMqtt == "true",
-                      ldrInterval, ldrMinMqtt.toInt());
-    delay(DELAY_500);
-    content = F("Success: rebooting the microcontroller using your credentials.");
-    statusCode = 200;
-    server.sendHeader(F("Access-Control-Allow-Origin"), "*");
-    server.send(statusCode, F("text/plain"), content);
-    delay(DELAY_500);
-    if (!bootstrapManager.jsonDoc[F("relayPin")].isNull() && !bootstrapManager.jsonDoc[F("sbPin")].isNull() && !
-      bootstrapManager.jsonDoc[F("ldrPin")].isNull()) {
-      relayPin = rPin.toInt();
-      sbPin = sPin.toInt();
-      ldrPin = lPin.toInt();
-      ledBuiltin = ledBi.toInt();
-      ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
-    }
-    delay(DELAY_500);
-    startUDP();
-  }
-  return true;
-}
-
-
-/**
- * Execute the MQTT topic swap
- * @param customtopic new topic to use
- */
-void NetManager::executeMqttSwap(const String& customtopic) {
-  Serial.println("Swapping topic=" + customtopic);
-  netManager.topicInUse = customtopic;
-  swapTopicUnsubscribe();
-  swapTopicReplace(customtopic);
-  swapTopicSubscribe();
 }
 
 #endif

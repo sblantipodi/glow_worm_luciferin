@@ -176,6 +176,23 @@ public:
     void manageAPSetting(bool isSettingRoot);
 
 private:
+    static UdpFrameReceiver udpFrames; ///< Shared by the UDP loop and the HTTP statistics endpoint.
+
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+    /**
+     * Appends a formatted fragment to a status or HTTP response buffer.
+     * @param buf destination buffer
+     * @param size capacity including the terminator
+     * @param len current payload length, updated only on success
+     * @param fmt printf-style format followed by its arguments
+     * @return false on a formatting error or truncation
+     */
+    static bool jsonAppend(char *buf, size_t size, size_t &len, const char *fmt, ...);
+
+    /** @return The higher of the network and serial frame rates. */
+    static float maxFramerate();
+#endif
+
     static bool processJson(JsonDocument &command);
 
 };

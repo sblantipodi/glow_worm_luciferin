@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <driver/parlio_tx.h>
+#include <esp32-hal-periman.h>
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <limits.h>
@@ -135,6 +136,7 @@ esp_err_t begin(const LedSegments &segments, bool rgbw) {
   if (segments.count < 2 || segments.count > LedSegments::capacity) return ESP_ERR_INVALID_ARG;
   const uint16_t ledCount = segments.outputs[segments.count - 1].stop;
   if (!segments.valid(ledCount)) return ESP_ERR_INVALID_ARG;
+  if (perimanGetPinBusType(segments.outputs[0].gpio) != ESP32_BUS_TYPE_INIT) return ESP_ERR_INVALID_STATE;
   channels = rgbw ? rgbwChannels : rgbChannels;
   dataLines = segments.count == narrowBus ? narrowBus : wideBus;
   colorBytes = ledCount * channels;

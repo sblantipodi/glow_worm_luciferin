@@ -19,22 +19,7 @@
 */
 
 #include "LedManager.h"
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-#include <esp32-hal-periman.h>
-#if defined(LUCIFERIN_I2S_PARALLEL_SUPPORTED)
-#include "I2sParallelLedDriver.h"
-namespace ParallelLedDriver = I2sParallelLedDriver;
-constexpr char parallelDriverName[] = "I2S";
-#elif defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED)
-#include "LcdParallelLedDriver.h"
-namespace ParallelLedDriver = LcdParallelLedDriver;
-constexpr char parallelDriverName[] = "LCD_CAM";
-#elif defined(LUCIFERIN_PARLIO_SUPPORTED)
-#include "ParlioLedDriver.h"
-namespace ParallelLedDriver = ParlioLedDriver;
-constexpr char parallelDriverName[] = "PARLIO";
-#endif
-#endif
+#include "../include/ParallelLedDriver.h"
 
 /**
  * Polls the active strip or parallel segments independently of the status LED.
@@ -171,8 +156,8 @@ byte *colorKtoRGB(byte *rgb) {
 }
 
 /**
- * Apply brightness correction on DMA mode
- * @param b red channel
+ * Scales one channel by the active brightness.
+ * @param c channel value before correction
  * @return corrected brightness
  */
 uint8_t applyBrightnessCorrection(uint8_t c) {
@@ -248,8 +233,7 @@ uint16_t lastKelvin = 0;
 byte colorCorrectionRGB[] = {0, 0, 0};
 
 /**
- * Apply white temp correction on RGB color.
- * This function kicks in is Luciferin is not in bias light mode.
+ * Applies brightness and channel order, with white balance outside streaming.
  *
  * @param r red channel
  * @param g green channel
@@ -274,9 +258,8 @@ RgbColor calculateRgbMode(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 /**
- * Apply white temp correction on RGB color and calculate W channel
- * colorMode can be: 1 = RGB, 2 = RGBW Accurate, 3 = RGBW Brighter, 4 = RGBW RGB only
- * This function kicks in is Luciferin is not in bias light mode.
+ * Computes the white channel for the selected RGBW mode and applies brightness
+ * and channel order, with white balance outside streaming.
  *
  * @param r red channel
  * @param g green channel
@@ -394,6 +377,11 @@ void LedManager::setPixelColor(uint16_t index, uint8_t rToOrder, uint8_t gToOrde
 #endif
 }
 
+/**
+ * Removes the stored white contribution from the three color channels.
+ * @param colorRGBW pixel read from the RGBW buffer
+ * @return RGB values clamped at zero
+ */
 RgbColor convertRgbwToRgb(RgbwColor colorRGBW) {
   uint8_t red = max(0, colorRGBW.R - colorRGBW.W);
   uint8_t green = max(0, colorRGBW.G - colorRGBW.W);
@@ -458,488 +446,10 @@ RgbColor LedManager::getPixelColor(uint16_t index) const {
 }
 
 /**
- * Releases the previous output and clears its GPIO reservations from the settings page.
- * @return false if the parallel driver could not be released after retrying
- */
-bool LedManager::cleanLEDs() {
-  boolean cleared = false;
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  const esp_err_t stopped = ParallelLedDriver::end();
-  if (stopped != ESP_OK) {
-    Serial.printf("%s shutdown failed: %s\n", parallelDriverName, esp_err_to_name(stopped));
-    if (ParallelLedDriver::end() != ESP_OK) return false;
-  }
-  LedSegments::activePins = 0;
-#endif
-#if defined(ARDUINO_ARCH_ESP32)
-  if (ledsEsp32 != NULL) {
-    while (!ledsEsp32->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsEsp32;
-    ledsEsp32 = NULL;
-  } else if (ledsEsp32Rgbw != NULL) {
-    while (!ledsEsp32Rgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsEsp32Rgbw;
-    ledsEsp32Rgbw = NULL;
-  } else if (ledsEsp32DotStar != NULL) {
-    while (!ledsEsp32DotStar->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsEsp32DotStar;
-    ledsEsp32DotStar = NULL;
-  }
-#endif
-#if defined(ESP8266)
-  if (ledsDma != nullptr) {
-    while (!ledsDma->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsDma;
-    ledsDma = nullptr;
-  } else if (ledsDmaRgbw != nullptr) {
-    while (!ledsDmaRgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsDmaRgbw;
-    ledsDmaRgbw = nullptr;
-  } else if (ledsUart != nullptr) {
-    while (!ledsUart->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsUart;
-    ledsUart = nullptr;
-  } else if (ledsUartRgbw != nullptr) {
-    while (!ledsUartRgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsUartRgbw;
-    ledsUartRgbw = nullptr;
-  } else if (ledsStandard != nullptr) {
-    while (!ledsStandard->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsStandard;
-    ledsStandard = nullptr;
-  } else if (ledsStandardRgbw != nullptr) {
-    while (!ledsStandardRgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsStandardRgbw;
-    ledsStandardRgbw = nullptr;
-  } else if (ledsDotStar != nullptr) {
-    while (!ledsDotStar->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsDotStar;
-    ledsDotStar = nullptr;
-  }
-#endif
-  if (cleared) {
-    Serial.println("LEDs cleared");
-  }
-  return true;
-}
-
-/**
- * Init led strip. No hardware, ALL GPIO, yes serial read/write
- */
-void LedManager::initStandard() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsStandard = new NeoPixelBus<NeoRgbFeature, NeoEsp8266BitBangWs2812xMethod >(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsStandard == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsStandard->Begin();
-  ledsStandard->Show();
-#endif
-}
-
-/**
- * Init led strip RGBW. No hardware, ALL GPIO, yes serial read/write
- */
-void LedManager::initStandardRgbw() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsStandardRgbw = new NeoPixelBus<NeoRgbwFeature, NeoEsp8266BitBangSk6812Method >(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsStandardRgbw == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-
-  flushSerial();
-  ledsStandardRgbw->Begin();
-  ledsStandardRgbw->Show();
-#endif
-}
-
-/**
- * Init led strip RGB. Hardware UART, GPIO2, yes serial read/writeHardware UART, GPIO2, yes serial read/write
- */
-void LedManager::initUart() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsUart = new NeoPixelBus<NeoRgbFeature, NeoEsp8266Uart1800KbpsMethod>(dynamicLedNum, 2); // and recreate with new count
-  if (ledsUart == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsUart->Begin();
-  ledsUart->Show();
-#endif
-}
-
-/**
- * Init led strip RGBW. Hardware UART, GPIO2, yes serial read/write
- */
-void LedManager::initUartRgbw() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsUartRgbw = new NeoPixelBus<NeoRgbwFeature, NeoEsp8266Uart1Sk6812Method>(dynamicLedNum, 2); // and recreate with new count
-  if (ledsUartRgbw == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsUartRgbw->Begin();
-  ledsUartRgbw->Show();
-#endif
-}
-
-/**
- * Init led strip RGB. Hardware DMA, GPIO3, no serial read, yes serial write
- */
-void LedManager::initDma() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsDma = new NeoPixelBus<NeoRgbFeature, Neo800KbpsMethod >(dynamicLedNum, 3); // and recreate with new count
-  if (ledsDma == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsDma->Begin();
-  ledsDma->Show();
-#endif
-}
-
-/**
- * Init led strip RGB. DotStar
- */
-void LedManager::initDotStar() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsDotStar = new NeoPixelBus<DotStarRgbFeature, DotStarMethod>(dynamicLedNum, gpioClockInUse, gpioInUse); // and recreate with new count
-  if (ledsDotStar == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsDotStar->Begin();
-  ledsDotStar->Show();
-#endif
-}
-
-/**
- * Init led strip RGBW. Hardware DMA, GPIO3, no serial read, yes serial write
- */
-void LedManager::initDmaRgbw() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsDmaRgbw = new NeoPixelBus<NeoRgbwFeature, NeoSk6812Method>(dynamicLedNum, 3); // and recreate with new count
-  if (ledsDmaRgbw == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsDmaRgbw->Begin();
-  ledsDmaRgbw->Show();
-#endif
-}
-
-/**
- * Releases the previous output and initializes one WS2812x strip on RMT.
- * Leaves the output unavailable on allocation or teardown failure.
- */
-void LedManager::initEsp32() {
-#if defined(ARDUINO_ARCH_ESP32)
-  if (!cleanLEDs()) return;
-  ledsEsp32 = new NeoPixelBus<NeoRgbFeature, NeoWs2812xMethod>(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsEsp32 == NULL) {
-    Serial.println(F("OUT OF MEMORY"));
-  } else {
-    Serial.println();
-    Serial.println(F("Initializing..."));
-    flushSerial();
-    ledsEsp32->Begin();
-    ledsEsp32->Show();
-  }
-#endif
-}
-
-/**
- * Releases the previous output and initializes DotStar on its data and clock pins.
- * Leaves the output unavailable on allocation or teardown failure.
- */
-void LedManager::initEsp32DotStar() {
-#if defined(ARDUINO_ARCH_ESP32)
-  if (!cleanLEDs()) return;
-  ledsEsp32DotStar = new NeoPixelBus<DotStarRgbFeature, DotStarMethod>(dynamicLedNum, gpioClockInUse, gpioInUse); // and recreate with new count
-  if (ledsEsp32DotStar == NULL) {
-    Serial.println(F("OUT OF MEMORY"));
-  } else {
-    Serial.println();
-    Serial.println(F("Initializing..."));
-    flushSerial();
-    ledsEsp32DotStar->Begin();
-    ledsEsp32DotStar->Show();
-  }
-#endif
-}
-
-/**
- * Releases the previous output and initializes one SK6812 strip on RMT.
- * Leaves the output unavailable on allocation or teardown failure.
- */
-void LedManager::initEsp32Rgbw() {
-#if defined(ARDUINO_ARCH_ESP32)
-  if (!cleanLEDs()) return;
-  ledsEsp32Rgbw = new NeoPixelBus<NeoRgbwFeature, NeoSk6812Method>(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsEsp32Rgbw == NULL) {
-    Serial.println(F("OUT OF MEMORY"));
-  } else {
-    Serial.println();
-    Serial.println(F("Initializing..."));
-    flushSerial();
-    ledsEsp32Rgbw->Begin();
-    ledsEsp32Rgbw->Show();
-  }
-#endif
-}
-
-/**
- * Releases the old output before checking ownership of the requested GPIOs.
- * Selects I2S on classic ESP32, LCD_CAM on S3 or PARLIO on C5, C6 and S31
- * for valid parallel layouts. Records active pins for settings readback.
- * Uses RMT for a single output or on setup failure. DotStar keeps its clock pin.
- * Aborts initialization if the previous output cannot be released safely.
- */
-void LedManager::initLeds() {
-#if defined(ARDUINO_ARCH_ESP32)
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  // IDF reserves the RMT pin while the channel is alive. NeoPixelBus also
-  // leaves data and clock pins registered as GPIO inputs on destruction.
-  static uint8_t previousData = GPIO_DISABLED;
-  static uint8_t previousClock = GPIO_DISABLED;
-  if (LedSegments::configured.count > 1) {
-    if (!cleanLEDs()) return;
-    for (uint8_t pin : {previousData, previousClock}) {
-      if (pin != GPIO_DISABLED && perimanGetPinBusType(pin) == ESP32_BUS_TYPE_GPIO) perimanClearPinBus(pin);
-    }
-    previousData = previousClock = GPIO_DISABLED;
-  }
-  const LedSegments segments = LedSegments::forStrip(dynamicLedNum);
-  if (segments.count > 1) {
-    esp_err_t result = ParallelLedDriver::begin(segments, colorMode != 1);
-    if (result == ESP_OK) result = ParallelLedDriver::show();
-    if (result == ESP_OK) {
-      for (uint8_t i = 0; i < segments.count; ++i) {
-        LedSegments::activePins |= 1ULL << segments.outputs[i].gpio;
-      }
-      Serial.printf("%s: %u segments\n", parallelDriverName, segments.count);
-      return;
-    }
-    Serial.printf("%s initialization failed: %s, using RMT\n", parallelDriverName, esp_err_to_name(result));
-  }
-#endif
-  switch (colorMode) {
-    case 1:
-      initEsp32();
-      break;
-    case 2:
-    case 3:
-    case 4:
-      initEsp32Rgbw();
-      break;
-    case 5:
-      initEsp32DotStar();
-      break;
-  }
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  if (ledsEsp32 || ledsEsp32Rgbw || ledsEsp32DotStar) previousData = gpioInUse;
-  if (ledsEsp32DotStar) previousClock = gpioClockInUse;
-#endif
-#else
-  if (gpioInUse == 3) {
-      switch (colorMode) {
-        case 1:
-          initDma();
-          break;
-        case 2:
-        case 3:
-        case 4:
-          initDmaRgbw();
-          break;
-        case 5:
-          initDotStar();
-      }
-    } else if (gpioInUse == 2) {
-      switch (colorMode) {
-        case 1:
-          initUart();
-          break;
-        case 2:
-        case 3:
-        case 4:
-          initUartRgbw();
-          break;
-        case 5:
-          initDotStar();
-      }
-    } else {
-      switch (colorMode) {
-        case 1:
-          initStandard();
-          break;
-        case 2:
-        case 3:
-        case 4:
-          initStandardRgbw();
-          break;
-        case 5:
-          initDotStar();
-      }
-    }
-#endif
-}
-
-/**
- * Finishes UART transmission before LED reinitialization on ESP8266 and
- * classic ESP32 while preserving queued RX bytes. Other targets skip the
- * flush, which can block on native USB CDC.
- */
-void LedManager::flushSerial() {
-#if defined(ESP8266)
-  Serial.flush();
-#elif CONFIG_IDF_TARGET_ESP32
-  Serial.flush(true);
-#endif
-}
-
-/**
- * Set color mode received by the Firefly Luciferin software
- * @param colorMode
- */
-void LedManager::setColorMode(int colorModeToUse) {
-  Serial.println("CHANGING COLOR MODE");
-  JsonDocument colorModeDoc;
-  colorModeDoc[COLOR_MODE_PARAM] = colorModeToUse;
-  BootstrapManager::writeToLittleFS(colorModeDoc, COLOR_MODE_FILENAME);
-  delay(20);
-}
-
-/**
- * Set color mode received by the Firefly Luciferin software
- * @param colorMode
- */
-void LedManager::setColorOrder(int colorOrderToUse) {
-  Serial.println("CHANGING COLOR MODE");
-  JsonDocument colorOrderDoc;
-  colorOrderDoc[COLOR_ORDER_PARAM] = colorOrderToUse;
-  BootstrapManager::writeToLittleFS(colorOrderDoc, COLOR_ORDER_FILENAME);
-  delay(20);
-}
-
-/**
- * Set LDR params received by the Firefly Luciferin software
- * @param ldrEnabledToSet LDR enabled or disabled
- * @param ldrTurnOffToSet Turn off LEDs before LDR readings
- * @param ldrIntervalToSet Interval between readings
- * @param minLdr min brightness when using LDR
- * @param ledOnParam turn on LEDs automatically at boot
- */
-void LedManager::setLdr(boolean ldrEnabledToSet, boolean ldrTurnOffToSet, uint8_t ldrIntervalToSet, uint8_t minLdr) {
-  Serial.println(F("CHANGING LDR"));
-  previousMillisLDR = 0;
-  JsonDocument ldrDoc;
-  ldrDoc[LDR_PARAM] = ldrEnabledToSet;
-  ldrDoc[LDR_TO_PARAM] = ldrTurnOffToSet;
-  ldrDoc[LDR_INTER_PARAM] = ldrIntervalToSet;
-  ldrDoc[MIN_LDR_PARAM] = minLdr;
-  BootstrapManager::writeToLittleFS(ldrDoc, LDR_FILENAME);
-  delay(20);
-}
-
-
-/**
- * Set LDR params received by the Firefly Luciferin software
- * @param maxLdr value used during the calibration
- */
-void LedManager::setLdr(int maxLdr) {
-  Serial.println(F("CHANGING LDR"));
-  JsonDocument ldrDoc;
-  ldrDoc[MAX_LDR_PARAM] = maxLdr;
-  BootstrapManager::writeToLittleFS(ldrDoc, LDR_CAL_FILENAME);
-  delay(20);
-}
-
-/**
- * Set LDR params received by the Firefly Luciferin software
- * @param ldrEnabledToSet LDR enabled or disabled
- * @param ldrTurnOffToSet Turn off LEDs before LDR readings
- * @param ldrIntervalToSet Interval between readings
- * @param minLdr min brightness when using LDR
- * @param ledBuiltin built in led
- * @param relInv relay iverted
- */
-void LedManager::setPins(uint8_t relayPinParam, uint8_t sbPinParam, uint8_t ldrPinParam, bool relInv, uint8_t ledBuiltin) {
-  Serial.println(F("CHANGING PINs"));
-  JsonDocument ldrDoc;
-  ldrDoc[RELAY_PIN_PARAM] = relayPinParam;
-  ldrDoc[SB_PIN_PARAM] = sbPinParam;
-  ldrDoc[LDR_PIN_PARAM] = ldrPinParam;
-  ldrDoc[RELAY_INV_PARAM] = relInv;
-  ldrDoc[LED_BUILTIN_PARAM] = ledBuiltin;
-  BootstrapManager::writeToLittleFS(ldrDoc, PIN_FILENAME);
-  delay(200);
-  Helpers::safeRestart();
-}
-
-/**
- * Persists the requested color mode and rebuilds the output when switching
- * between RGB, RGBW and DotStar. RGBW variants share the same wire format.
- * @param newColorMode Glow Worm color mode from the serial configuration
- */
-void LedManager::setColorModeInit(uint8_t newColorMode) {
-  if (colorMode != newColorMode) {
-    setColorMode(newColorMode);
-  }
-  const bool reinit = (newColorMode == 1) != (colorMode == 1) || (newColorMode == 5) != (colorMode == 5);
-  colorMode = newColorMode;
-  if (reinit) {
-    initLeds();
-  }
-}
-
-/**
- * Set color mode, store it, reinit led strip
- * @param newColorOrder color mode to use
- */
-void LedManager::setColorOrderInit(uint8_t newColorOrder) {
-  if (colorOrder != newColorOrder) {
-    setColorOrder(newColorOrder);
-    initLeds();
-  }
-  colorOrder = newColorOrder;
-}
-
-/**
- * Explicit side effect of a black (0,0,0) color command: the Firefly Luciferin
- * software sends black to turn the strip off, so the solid effect is forced otherwise
- * a running effect (fire, twinkle, ...) would repaint the strip on the next frame.
+ * Forces the solid effect for a black command so the next effect frame cannot relight the strip.
+ * @param inR red channel
+ * @param inG green channel
+ * @param inB blue channel
  */
 static void forceSolidForBlack(uint8_t inR, uint8_t inG, uint8_t inB) {
   if (inR == 0 && inG == 0 && inB == 0) {
@@ -960,7 +470,7 @@ void LedManager::setColor(uint8_t inR, uint8_t inG, uint8_t inB) {
 }
 
 /**
- * Update transition from one color to another
+ * Displays the next due blend step and clears the transition flags at the end.
  */
 void LedManager::updateTransition() {
   if (!transitioning) return;
@@ -1039,85 +549,4 @@ void LedManager::setColorLoop(uint8_t inR, uint8_t inG, uint8_t inB) {
     ledManager.ledShow();
   }
   delay(DELAY_10);
-}
-
-/**
- * Set numled received by the Firefly Luciferin software
- * @param numLedFromLuciferin int
- */
-void LedManager::setNumLed(int numLedFromLuciferin) {
-  ledManager.dynamicLedNum = numLedFromLuciferin;
-  JsonDocument numLedDoc;
-  numLedDoc[LED_NUM_PARAM] = ledManager.dynamicLedNum;
-  BootstrapManager::writeToLittleFS(numLedDoc, LED_NUM_FILENAME);
-  delay(20);
-}
-
-/**
- * Set white temp received by the Firefly Luciferin software
- * @param wt white temp
- */
-void LedManager::setWhiteTemp(int wt) {
-  Serial.println(F("CHANGING WHITE TEMP"));
-  whiteTempInUse = wt;
-  JsonDocument whiteTempDoc;
-  whiteTempDoc[WHITE_TEMP_PARAM] = wt;
-  BootstrapManager::writeToLittleFS(whiteTempDoc, WHITE_TEMP_FILENAME);
-  delay(20);
-}
-
-/**
- * Manage built in LED in GRB color order
- * @param r red
- * @param g green
- * @param b blu
- */
-void LedManager::manageBuiltInLed(uint8_t r, uint8_t g, uint8_t b) {
-#if !defined(false)
-  if (ledBuiltin != GPIO_DISABLED) {
-    if (ledBuiltin != gpioInUse) {
-#if defined(ARDUINO_ARCH_ESP32)
-      int values[4];
-      bool gpioIsUsedForEth = false;
-      if (ethd > 0 && ethd < spiStartIdx) {
-        values[0] = ethernetDevices[ethd].address;
-        values[1] = ethernetDevices[ethd].mdc;
-        values[2] = ethernetDevices[ethd].mdio;
-        values[3] = ethernetDevices[ethd].power;
-      } else if (ethd == spiStartIdx) {
-        values[0] = miso;
-        values[1] = mosi;
-        values[2] = sclk;
-        values[3] = cs;
-      } else if (ethd > spiStartIdx) {
-        int deviceNumber = ethd - spiStartIdx - 1;
-        values[0] = ethernetDevicesSpi[deviceNumber].cs_pin;
-        values[1] = ethernetDevicesSpi[deviceNumber].sclk_sck_pin;
-        values[2] = ethernetDevicesSpi[deviceNumber].miso_pin;
-        values[3] = ethernetDevicesSpi[deviceNumber].mosi_pin;
-      }
-      for (int i = 0; i < 4; i++) {
-        if (values[i] == ledBuiltin) {
-          gpioIsUsedForEth = true;
-          break;
-        }
-      }
-      if (!gpioIsUsedForEth) {
-        if (!ledManager.builtInLed) {
-          ledManager.builtInLed = new NeoPixelBus<NeoRgbFeature, NeoEsp32BitBangWs2812xMethod>(1, ledBuiltin);
-          ledManager.builtInLed->Begin();
-        }
-        ledManager.builtInLed->SetPixelColor(0, RgbColor(r, g, b));
-        ledManager.builtInLed->Show();
-      }
-#else
-      if (r > 0 || g > 0 || b > 0) {
-        digitalWrite(LED_BUILTIN, LOW);
-      } else {
-        digitalWrite(LED_BUILTIN, HIGH);
-      }
-#endif
-    }
-  }
-#endif
 }

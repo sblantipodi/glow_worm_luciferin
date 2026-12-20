@@ -51,8 +51,8 @@ public:
     struct Stats {
         uint32_t packets = 0;         ///< Datagram reads passed to the receiver.
         uint32_t received = 0;        ///< Complete frames assembled.
-        uint32_t shown = 0;           ///< Frames passed to the display callback.
-        uint32_t dropped = 0;         ///< Complete frames skipped before display.
+        uint32_t shown = 0;           ///< Frames accepted by the display callback.
+        uint32_t dropped = 0;         ///< Complete frames skipped or rejected by the display callback.
         uint32_t incomplete = 0;      ///< Unfinished frames superseded, expired or reset.
         uint32_t expired = 0;         ///< Deadline misses already counted in incomplete or dropped.
         uint32_t rejectedPackets = 0; ///< Datagrams rejected during validation or assembly.
@@ -73,7 +73,8 @@ public:
      *             until the next read, or nullptr for an empty socket. Invalid packets
      *             can be reported with zero length and are counted as rejected.
      * @param prepare copies a complete decoded frame from this receiver to the strip buffer
-     * @param show displays the prepared strip buffer
+     * @param show submits the prepared strip buffer and returns true on success.
+     *             Failed submissions count as dropped frames.
      * @param nowMs supplies a wrapping 32-bit millisecond clock, including after preparation
      * @param canShowPair checks strip readiness and transfer time given the physical LED
      *                    count and remaining budget in microseconds for the older frame
@@ -146,9 +147,10 @@ public:
                 && uint8_t(sequence - firstSequence) == 1) {
             const uint32_t age = now - previousStart;
             if (age < pairBudgetMs && canShowPair(physical, (pairBudgetMs - age) * 1000u)) {
-                show();
-                ++stats.shown;
-                --completed;
+                if (show()) {
+                    ++stats.shown;
+                    --completed;
+                }
                 now = nowMs();
             }
         }
@@ -159,9 +161,10 @@ public:
             now = nowMs();
         }
         if (now - latestStart < maxFrameAgeMs) {
-            show();
-            ++stats.shown;
-            --completed;
+            if (show()) {
+                ++stats.shown;
+                --completed;
+            }
         } else {
             ++stats.expired;
         }
