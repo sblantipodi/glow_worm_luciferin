@@ -48,12 +48,15 @@ namespace {
 constexpr int port = 0;
 constexpr char owner[] = "Luciferin LEDs";
 constexpr uint32_t sourceHz = 160000000;
-// 160 MHz / 5 / 5 = 6.4 MHz BCK. LCD mode outputs one sample every two clocks.
-constexpr uint32_t masterDivider = 5;
-constexpr uint32_t bitClockDivider = 5;
+// 160 MHz / (8 + 1/3) / 4 = 4.8 MHz BCK. LCD mode outputs one sample every two clocks.
+constexpr uint32_t masterDivider = 8;
+constexpr uint32_t masterFractionNumerator = 1;
+constexpr uint32_t masterFractionDenominator = 3;
+constexpr uint32_t bitClockDivider = 4;
 constexpr uint32_t lcdClocksPerSample = 2;
-constexpr uint32_t sampleRateHz = sourceHz / masterDivider / bitClockDivider / lcdClocksPerSample;
-constexpr uint32_t samplesPerBit = 4;
+constexpr uint32_t sampleRateHz = sourceHz * masterFractionDenominator /
+    (masterDivider * masterFractionDenominator + masterFractionNumerator) / bitClockDivider / lcdClocksPerSample;
+constexpr uint32_t samplesPerBit = 3;
 constexpr uint32_t ledBitRate = 800000;
 constexpr uint32_t microsPerSecond = 1000000;
 constexpr uint32_t rgbResetUs = 300;
@@ -71,7 +74,7 @@ constexpr size_t bytesPerBlock = LLDESC_MAX_NUM_PER_DESC / encodedByteSize;
 constexpr uint32_t txInterrupts = I2S_OUT_TOTAL_EOF_INT_ENA | I2S_OUT_DSCR_ERR_INT_ENA;
 static_assert(sampleRateHz == ledBitRate * samplesPerBit);
 static_assert(laneBits * bitsPerByte == 32, "Eight four-lane samples fit one lookup word");
-static_assert(sampleBits * samplesPerBit == 64, "Two FIFO words per LED bit");
+static_assert(sampleBits * samplesPerBit * 2 == 96, "Three FIFO words per pair of LED bits");
 
 struct Lane {
   size_t offset;
@@ -151,8 +154,8 @@ constexpr auto makeLaneBits() {
 
 /**
  * Interleaves the active outputs into 16-bit LCD samples. The ESP32 FIFO emits
- * the high half of each word first. Each bit uses four ticks (1000 or 1100),
- * giving high pulses of 312.5 ns and 625 ns at 800 kbit/s. Short lanes
+ * the high half of each word first. Each bit uses three ticks (100 or 110),
+ * giving high pulses of about 417 ns and 833 ns at 800 kbit/s. Short lanes
  * and the separate reset tail stay low. Only the free frame is written.
  */
 void encodeFrame() {
@@ -172,18 +175,19 @@ void encodeFrame() {
       active |= 1u << lane;
       data |= spread[colors[lanes[lane].offset + byte]] << lane;
     }
-    // The first word carries the high and data samples. The second keeps all lanes low.
-    for (unsigned bit = 0; bit < bitsPerByte; ++bit) {
+    // Two bits form six consecutive samples: high, A, low, high, B, low.
+    for (unsigned bit = 0; bit < bitsPerByte; bit += 2) {
       *out++ = (active << sampleBits) | (data & laneMask);
-      *out++ = 0;
-      data >>= laneBits;
+      *out++ = active;
+      *out++ = ((data >> laneBits) & laneMask) << sampleBits;
+      data >>= 2 * laneBits;
     }
   }
 }
 
 /**
  * Configures the exclusively owned I2S0 as a 16-bit LCD master. The PLL
- * produces a 6.4 MHz bit clock and a 3.2 MHz parallel sample rate.
+ * produces a 4.8 MHz bit clock and a 2.4 MHz parallel sample rate.
  */
 void configurePort() {
   PERIPH_RCC_ATOMIC() {
@@ -191,7 +195,7 @@ void configurePort() {
     i2s_ll_enable_core_clock(&I2S0, true);
   }
   i2s_ll_tx_clk_set_src(&I2S0, I2S_CLK_SRC_PLL_160M);
-  i2s_ll_set_raw_mclk_div(&I2S0, masterDivider, 1, 0); // Integer divisor, no fractional part.
+  i2s_ll_set_raw_mclk_div(&I2S0, masterDivider, masterFractionDenominator, masterFractionNumerator);
   i2s_ll_tx_set_bck_div_num(&I2S0, bitClockDivider);
   i2s_ll_tx_enable_std(&I2S0);
   i2s_ll_enable_lcd(&I2S0, true);
