@@ -276,7 +276,7 @@ void NetManager::callback(char* topic, byte* payload, unsigned int length) {
 }
 
 /**
- * Parses the MQTT stream in place, resizes the strip when needed and counts
+ * Parses the MQTT stream in place, resizes or retries the strip and counts
  * submitted frames. A zero LED count stops streaming.
  * @param payload mutable, null-terminated comma-separated frame
  */
@@ -306,10 +306,7 @@ void NetManager::fromMqttStreamToStrip(char* payload) {
     effect = Effect::solid;
   }
   else {
-    if (ledManager.dynamicLedNum != numLedFromLuciferin) {
-      LedManager::setNumLed(numLedFromLuciferin);
-      ledManager.initLeds();
-    }
+    ledManager.prepareStream(numLedFromLuciferin);
     // Bound the writes to the declared LED count; setPixelColor also guards its index
     while (ptr != nullptr && index < numLedFromLuciferin) {
       myLeds = strtoul(ptr, &ptrAtoi, 10);

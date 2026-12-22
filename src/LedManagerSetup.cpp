@@ -27,6 +27,11 @@
 #include "driver/ParallelLedDriver.h"
 #include "driver/RmtLedDriver.h"
 
+namespace {
+constexpr uint32_t initRetryMs = 500;
+uint32_t lastInitAttemptMs = 0;
+}
+
 /**
  * Releases DotStar synchronously or drains the active one-wire output before teardown.
  * On ESP8266, waits for bitbang reset, releases UART1 or stops I2S and
@@ -66,6 +71,7 @@ bool LedManager::cleanLEDs() {
   return true;
 }
 
+/** Replaces the active output with a black DotStar strip, logging setup failures. */
 void LedManager::initDotStar() {
   if (!cleanLEDs()) return;
   Serial.println(F("Initializing DotStar..."));
@@ -78,6 +84,25 @@ void LedManager::initDotStar() {
 }
 
 /**
+ * Resizes once per count change and retries failed initialization while streaming.
+ * A busy output still has a nonzero wire time. DotStar is synchronous and has
+ * no fixed wire time, so its availability is checked directly.
+ * @param count physical LED count received over USB, UDP or MQTT
+ */
+void LedManager::prepareStream(uint16_t count) {
+  if (dynamicLedNum != count) {
+    setNumLed(count);
+    reinitLEDTriggered = true;
+  }
+  if (!reinitLEDTriggered) {
+    if (colorMode == DOTSTAR_MODE ? DotStarLedDriver::canShow() : transferTimeUs() != 0) return;
+    if (uint32_t(millis() - lastInitAttemptMs) < initRetryMs) return;
+  }
+  reinitLEDTriggered = false;
+  initLeds();
+}
+
+/**
  * Releases the old output before checking ownership of the requested GPIOs.
  * Selects I2S on classic ESP32, LCD_CAM on S3 or PARLIO on C5, C6 and S31
  * for valid parallel layouts. Records active pins for settings readback.
@@ -85,9 +110,11 @@ void LedManager::initDotStar() {
  * GPIO2, I2S with SLC DMA on GPIO3 and software output elsewhere. Logs setup failures
  * and leaves the software strip ready to retry an interrupted initial frame.
  * DotStar always uses one data and one clock pin on both platforms.
- * Aborts initialization if the previous output cannot be released safely.
+ * Records the attempt for stream retries. Aborts initialization if the previous
+ * output cannot be released safely.
  */
 void LedManager::initLeds() {
+  lastInitAttemptMs = millis();
   if (colorMode == DOTSTAR_MODE) {
     initDotStar();
     return;

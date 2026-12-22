@@ -419,10 +419,18 @@ esp_err_t show() {
   return ESP_OK;
 }
 
+/**
+ * Stops exposing the current pixel layout during shutdown. If DMA remains
+ * active, keep its buffers and GPIO reservations until a later call can drain it.
+ * @return ESP_OK on success or the transfer or teardown error
+ */
 esp_err_t end() {
   if (!lcdOwned) return ESP_OK;
   esp_err_t drained = finishTransfer();
-  if (deadlineUs) return drained;
+  if (deadlineUs) {
+    laneCount = 0;
+    return drained;
+  }
   if (laneCount) {
     memset(colors, 0, colorBytes);
     esp_err_t blank = show();

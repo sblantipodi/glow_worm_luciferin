@@ -381,8 +381,8 @@ uint32_t usbLdrCalibrationStart = 0;
 bool usbLdrCalibrationPending = false;
 
 /**
- * Applies settings even when video colors have expired. Device commands and
- * local effects share the same header and must survive a slow transfer.
+ * Applies settings and prepares or retries the strip even when video colors
+ * have expired. Local effects share the same header and must survive a slow transfer.
  * @param frame validated frame view from the USB receiver
  * @return true if the strip buffer was prepared for display
  */
@@ -454,15 +454,7 @@ bool applyUsbFrame(const UsbFrameReceiver::Frame &frame) {
       ledManager.setPins(relayPin, sbPin, ldrPin, relInv, ledBuiltin);
     }
   }
-  if (ledManager.dynamicLedNum != frame.ledCount) {
-    LedManager::setNumLed(frame.ledCount);
-    ledManager.reinitLEDTriggered = true;
-  }
-
-  if (ledManager.reinitLEDTriggered) {
-    ledManager.reinitLEDTriggered = false;
-    ledManager.initLeds();
-  }
+  ledManager.prepareStream(frame.ledCount);
 
   if (baudRate != 0 && baudRateInUse != baudRate && (baudRate >= 1 && baudRate <= 10)) {
     Globals::setBaudRate(baudRate);

@@ -103,16 +103,13 @@ static constexpr const char *DNStatic = "DNStatic";
 UdpFrameReceiver NetManager::udpFrames;
 
 /**
- * Resizes the strip if needed and copies a complete GlowStream frame into it.
+ * Resizes or retries the strip as needed and copies a complete GlowStream frame into it.
  * Applies the frame brightness when LDR control is inactive and blanks the
  * strip during sensor readings if the configured LDR mode requires it.
  * @param frame receiver holding the physical RGB pixels for this callback
  */
 static void prepareUdpFrame(const UdpFrameReceiver &frame) {
-  if (ledManager.dynamicLedNum != frame.ledCount()) {
-    LedManager::setNumLed(frame.ledCount());
-    ledManager.initLeds();
-  }
+  ledManager.prepareStream(frame.ledCount());
   const bool ldr = Globals::isLdrEnabled();
   if (!ldr) brightness = frame.brightness();
   const bool blank = ldr && ldrInterval != 0 && ldrReading && ldrTurnOff;

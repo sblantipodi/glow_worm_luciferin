@@ -79,6 +79,13 @@ public:
      */
     void initLeds();
 
+    /**
+     * Applies pending stream pin or length changes and retries an unavailable
+     * output at a bounded rate. Only a new length is saved to LittleFS.
+     * @param count physical LED count after any group expansion
+     */
+    void prepareStream(uint16_t count);
+
     /** Replaces the active strip with a black DotStar frame, logging GPIO or allocation failures. */
     void initDotStar();
 

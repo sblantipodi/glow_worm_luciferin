@@ -24,6 +24,7 @@
 #include <new>
 #include <stdlib.h>
 #if defined(ARDUINO_ARCH_ESP32)
+#include <driver/gpio.h>
 #include <esp32-hal-periman.h>
 #endif
 
@@ -64,16 +65,17 @@ void sendByte(uint8_t value) {
 }
 
 /**
- * Returns an owned output to input mode, releasing Arduino's GPIO registration.
+ * Releases an owned output for reuse. ESP32 needs both the ESP-IDF reservation
+ * and Arduino registration cleared. Leave the pin alone if its bus changed.
  * @param pin physical GPIO previously configured by this driver
  */
 void releasePin(uint8_t pin) {
 #if defined(ARDUINO_ARCH_ESP32)
   if (perimanGetPinBusType(pin) != ESP32_BUS_TYPE_GPIO) return;
-#endif
-  pinMode(pin, INPUT);
-#if defined(ARDUINO_ARCH_ESP32)
+  if (gpio_reset_pin(static_cast<gpio_num_t>(pin)) != ESP_OK) return;
   perimanClearPinBus(pin);
+#else
+  pinMode(pin, INPUT);
 #endif
 }
 }

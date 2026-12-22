@@ -19,40 +19,42 @@
 */
 
 #include "EffectsManager.h"
+#include <new>
 
 /**
- * Fire effect
- * @param cooling config effect param
- * @param sparking config effect param
- * @param speedDelay config effect param
+ * Advances the heat simulation and displays one frame. Skips empty strips and
+ * retries on the next call if the heat buffer cannot be allocated.
+ * @param cooling heat loss factor
+ * @param sparking ignition threshold on the 0–255 scale
+ * @param speedDelay delay in milliseconds after displaying a frame
  */
 void EffectsManager::fire(int cooling, int sparking, int speedDelay) {
-  int cooldown;
-
-  if (heat == nullptr || heatSize != ledManager.dynamicLedNum) {
-    if (heat != nullptr) {
-      delete[] heat;
-    }
-    heatSize = ledManager.dynamicLedNum;
-    heat = new byte[heatSize]();
+  constexpr int sparkCells = 7;
+  const int count = ledManager.dynamicLedNum;
+  if (heatSize != count) freeFireBuffer();
+  if (!count) return;
+  if (!heat) {
+    heat = new (std::nothrow) byte[count]();
+    if (!heat) return;
+    heatSize = count;
   }
 
   // Cool down every cell a little
-  for (int i = 0; i < ledManager.dynamicLedNum; i++) {
-    cooldown = random(0, ((cooling * 10) / ledManager.dynamicLedNum) + 2);
+  for (int i = 0; i < count; i++) {
+    const int cooldown = random(0, ((cooling * 10) / count) + 2);
     heat[i] = (cooldown > heat[i]) ? 0 : heat[i] - cooldown;
   }
   // Heat from each cell drifts 'up' and diffuses a little
-  for (int k = ledManager.dynamicLedNum - 1; k >= 3; k--) {
+  for (int k = count - 1; k >= 3; k--) {
     heat[k] = (heat[k - 1] + heat[k - 2] + heat[k - 3]) / 3;
   }
   // Randomly ignite new 'sparks' near the bottom
   if (random(255) < sparking) {
-    int y = random(7);
+    const int y = random(count < sparkCells ? count : sparkCells);
     heat[y] = heat[y] + random(160, 255);
   }
   // Convert heat to LED colors
-  for (int j = 0; j < ledManager.dynamicLedNum; j++) {
+  for (int j = 0; j < count; j++) {
     byte t192 = (byte) round((heat[j] / 255.0) * 191);
     byte heatramp = t192 & 0x3F;
     heatramp <<= 2;

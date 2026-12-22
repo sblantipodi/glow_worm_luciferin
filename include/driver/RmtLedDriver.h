@@ -67,8 +67,9 @@ namespace RmtLedDriver {
   esp_err_t show();
 
   /**
-   * Drains the channel, releases the GPIO and frees the encoder and pixel buffers.
-   * Retains resources still in use on failure so teardown can be retried.
+   * Blocks frame and pixel access before draining the channel, releasing the GPIO
+   * and freeing the encoder and buffers. On failure, call end() again to finish
+   * teardown. The old strip stays unavailable and transferTimeUs() returns zero.
    * @return ESP_OK if stopped or already inactive, otherwise the ESP-IDF error
    */
   esp_err_t end();
