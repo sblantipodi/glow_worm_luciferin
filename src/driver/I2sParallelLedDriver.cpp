@@ -18,7 +18,7 @@
   along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-#include "I2sParallelLedDriver.h"
+#include "driver/I2sParallelLedDriver.h"
 
 #ifdef LUCIFERIN_I2S_PARALLEL_SUPPORTED
 #include <algorithm>

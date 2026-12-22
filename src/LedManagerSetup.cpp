@@ -19,17 +19,24 @@
 */
 
 #include "LedManager.h"
-#include "../include/ParallelLedDriver.h"
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-#include <esp32-hal-periman.h>
-#endif
+#include "driver/BuiltInLedDriver.h"
+#include "driver/DotStarLedDriver.h"
+#include "driver/Esp8266BitBangLedDriver.h"
+#include "driver/Esp8266DmaLedDriver.h"
+#include "driver/Esp8266UartLedDriver.h"
+#include "driver/ParallelLedDriver.h"
+#include "driver/RmtLedDriver.h"
 
 /**
- * Releases the previous output and clears its GPIO reservations from the settings page.
- * @return false if the parallel driver could not be released after retrying
+ * Releases DotStar synchronously or drains the active one-wire output before teardown.
+ * On ESP8266, waits for bitbang reset, releases UART1 or stops I2S and
+ * restores the UART0 RX function on GPIO3.
+ * Clears the parallel GPIO reservations from the settings page.
+ * @return false if a driver could not be released after retrying
  */
 bool LedManager::cleanLEDs() {
-  boolean cleared = false;
+  bool cleared = DotStarLedDriver::canShow();
+  DotStarLedDriver::end();
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
   const esp_err_t stopped = ParallelLedDriver::end();
   if (stopped != ESP_OK) {
@@ -39,60 +46,19 @@ bool LedManager::cleanLEDs() {
   LedSegments::activePins = 0;
 #endif
 #if defined(ARDUINO_ARCH_ESP32)
-  if (ledsEsp32 != NULL) {
-    while (!ledsEsp32->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsEsp32;
-    ledsEsp32 = NULL;
-  } else if (ledsEsp32Rgbw != NULL) {
-    while (!ledsEsp32Rgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsEsp32Rgbw;
-    ledsEsp32Rgbw = NULL;
-  } else if (ledsEsp32DotStar != NULL) {
-    while (!ledsEsp32DotStar->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsEsp32DotStar;
-    ledsEsp32DotStar = NULL;
+  cleared |= RmtLedDriver::transferTimeUs() != 0;
+  const esp_err_t rmtStopped = RmtLedDriver::end();
+  if (rmtStopped != ESP_OK) {
+    Serial.printf("RMT shutdown failed: %s\n", esp_err_to_name(rmtStopped));
+    if (RmtLedDriver::end() != ESP_OK) return false;
   }
 #endif
 #if defined(ESP8266)
-  if (ledsDma != nullptr) {
-    while (!ledsDma->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsDma;
-    ledsDma = nullptr;
-  } else if (ledsDmaRgbw != nullptr) {
-    while (!ledsDmaRgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsDmaRgbw;
-    ledsDmaRgbw = nullptr;
-  } else if (ledsUart != nullptr) {
-    while (!ledsUart->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsUart;
-    ledsUart = nullptr;
-  } else if (ledsUartRgbw != nullptr) {
-    while (!ledsUartRgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsUartRgbw;
-    ledsUartRgbw = nullptr;
-  } else if (ledsStandard != nullptr) {
-    while (!ledsStandard->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsStandard;
-    ledsStandard = nullptr;
-  } else if (ledsStandardRgbw != nullptr) {
-    while (!ledsStandardRgbw->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsStandardRgbw;
-    ledsStandardRgbw = nullptr;
-  } else if (ledsDotStar != nullptr) {
-    while (!ledsDotStar->CanShow()) { yield(); }
-    cleared = true;
-    delete ledsDotStar;
-    ledsDotStar = nullptr;
-  }
+  cleared |= Esp8266DmaLedDriver::transferTimeUs() != 0 || Esp8266UartLedDriver::transferTimeUs() != 0 ||
+             Esp8266BitBangLedDriver::transferTimeUs() != 0;
+  Esp8266DmaLedDriver::end();
+  Esp8266UartLedDriver::end();
+  Esp8266BitBangLedDriver::end();
 #endif
   if (cleared) {
     Serial.println("LEDs cleared");
@@ -100,217 +66,41 @@ bool LedManager::cleanLEDs() {
   return true;
 }
 
-/**
- * Init led strip. No hardware, ALL GPIO, yes serial read/write
- */
-void LedManager::initStandard() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsStandard = new NeoPixelBus<NeoRgbFeature, NeoEsp8266BitBangWs2812xMethod >(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsStandard == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsStandard->Begin();
-  ledsStandard->Show();
-#endif
-}
-
-/**
- * Init led strip RGBW. No hardware, ALL GPIO, yes serial read/write
- */
-void LedManager::initStandardRgbw() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsStandardRgbw = new NeoPixelBus<NeoRgbwFeature, NeoEsp8266BitBangSk6812Method >(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsStandardRgbw == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-
-  flushSerial();
-  ledsStandardRgbw->Begin();
-  ledsStandardRgbw->Show();
-#endif
-}
-
-/**
- * Replaces the ESP8266 output with an RGB strip driven by UART on GPIO2.
- */
-void LedManager::initUart() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsUart = new NeoPixelBus<NeoRgbFeature, NeoEsp8266Uart1800KbpsMethod>(dynamicLedNum, 2); // and recreate with new count
-  if (ledsUart == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsUart->Begin();
-  ledsUart->Show();
-#endif
-}
-
-/**
- * Init led strip RGBW. Hardware UART, GPIO2, yes serial read/write
- */
-void LedManager::initUartRgbw() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsUartRgbw = new NeoPixelBus<NeoRgbwFeature, NeoEsp8266Uart1Sk6812Method>(dynamicLedNum, 2); // and recreate with new count
-  if (ledsUartRgbw == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsUartRgbw->Begin();
-  ledsUartRgbw->Show();
-#endif
-}
-
-/**
- * Init led strip RGB. Hardware DMA, GPIO3, no serial read, yes serial write
- */
-void LedManager::initDma() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsDma = new NeoPixelBus<NeoRgbFeature, Neo800KbpsMethod >(dynamicLedNum, 3); // and recreate with new count
-  if (ledsDma == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsDma->Begin();
-  ledsDma->Show();
-#endif
-}
-
-/**
- * Init led strip RGB. DotStar
- */
 void LedManager::initDotStar() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsDotStar = new NeoPixelBus<DotStarRgbFeature, DotStarMethod>(dynamicLedNum, gpioClockInUse, gpioInUse); // and recreate with new count
-  if (ledsDotStar == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
-  }
-  Serial.println();
-  Serial.println(F("Initializing..."));
+  if (!cleanLEDs()) return;
+  Serial.println(F("Initializing DotStar..."));
   flushSerial();
-  ledsDotStar->Begin();
-  ledsDotStar->Show();
-#endif
-}
-
-/**
- * Init led strip RGBW. Hardware DMA, GPIO3, no serial read, yes serial write
- */
-void LedManager::initDmaRgbw() {
-#if defined(ESP8266)
-  cleanLEDs();
-  ledsDmaRgbw = new NeoPixelBus<NeoRgbwFeature, NeoSk6812Method>(dynamicLedNum, 3); // and recreate with new count
-  if (ledsDmaRgbw == nullptr) {
-    Serial.println(F("OUT OF MEMORY"));
+  if (!DotStarLedDriver::begin(gpioInUse, gpioClockInUse, dynamicLedNum)) {
+    Serial.println(F("DotStar initialization failed, check GPIOs, LED count and free memory"));
+    return;
   }
-  Serial.println();
-  Serial.println(F("Initializing..."));
-  flushSerial();
-  ledsDmaRgbw->Begin();
-  ledsDmaRgbw->Show();
-#endif
-}
-
-/**
- * Releases the previous output and initializes one WS2812x strip on RMT.
- * Leaves the output unavailable on allocation or teardown failure.
- */
-void LedManager::initEsp32() {
-#if defined(ARDUINO_ARCH_ESP32)
-  if (!cleanLEDs()) return;
-  ledsEsp32 = new NeoPixelBus<NeoRgbFeature, NeoWs2812xMethod>(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsEsp32 == NULL) {
-    Serial.println(F("OUT OF MEMORY"));
-  } else {
-    Serial.println();
-    Serial.println(F("Initializing..."));
-    flushSerial();
-    ledsEsp32->Begin();
-    ledsEsp32->Show();
-  }
-#endif
-}
-
-/**
- * Releases the previous output and initializes DotStar on its data and clock pins.
- * Leaves the output unavailable on allocation or teardown failure.
- */
-void LedManager::initEsp32DotStar() {
-#if defined(ARDUINO_ARCH_ESP32)
-  if (!cleanLEDs()) return;
-  ledsEsp32DotStar = new NeoPixelBus<DotStarRgbFeature, DotStarMethod>(dynamicLedNum, gpioClockInUse, gpioInUse); // and recreate with new count
-  if (ledsEsp32DotStar == NULL) {
-    Serial.println(F("OUT OF MEMORY"));
-  } else {
-    Serial.println();
-    Serial.println(F("Initializing..."));
-    flushSerial();
-    ledsEsp32DotStar->Begin();
-    ledsEsp32DotStar->Show();
-  }
-#endif
-}
-
-/**
- * Releases the previous output and initializes one SK6812 strip on RMT.
- * Leaves the output unavailable on allocation or teardown failure.
- */
-void LedManager::initEsp32Rgbw() {
-#if defined(ARDUINO_ARCH_ESP32)
-  if (!cleanLEDs()) return;
-  ledsEsp32Rgbw = new NeoPixelBus<NeoRgbwFeature, NeoSk6812Method>(dynamicLedNum, gpioInUse); // and recreate with new count
-  if (ledsEsp32Rgbw == NULL) {
-    Serial.println(F("OUT OF MEMORY"));
-  } else {
-    Serial.println();
-    Serial.println(F("Initializing..."));
-    flushSerial();
-    ledsEsp32Rgbw->Begin();
-    ledsEsp32Rgbw->Show();
-  }
-#endif
+  DotStarLedDriver::show();
 }
 
 /**
  * Releases the old output before checking ownership of the requested GPIOs.
  * Selects I2S on classic ESP32, LCD_CAM on S3 or PARLIO on C5, C6 and S31
  * for valid parallel layouts. Records active pins for settings readback.
- * Uses RMT for a single output or on setup failure. DotStar keeps its clock pin.
+ * Uses RMT for a single output or on setup failure. ESP8266 uses UART1 on
+ * GPIO2, I2S with SLC DMA on GPIO3 and software output elsewhere. Logs setup failures
+ * and leaves the software strip ready to retry an interrupted initial frame.
+ * DotStar always uses one data and one clock pin on both platforms.
  * Aborts initialization if the previous output cannot be released safely.
  */
 void LedManager::initLeds() {
+  if (colorMode == DOTSTAR_MODE) {
+    initDotStar();
+    return;
+  }
+  constexpr uint8_t rgbMode = 1;
+  constexpr uint8_t lastRgbwMode = 4;
+  if (!cleanLEDs() || colorMode < rgbMode || colorMode > lastRgbwMode) return;
+  const bool rgbw = colorMode != rgbMode;
 #if defined(ARDUINO_ARCH_ESP32)
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  // IDF reserves the RMT pin while the channel is alive. NeoPixelBus also
-  // leaves data and clock pins registered as GPIO inputs on destruction.
-  static uint8_t previousData = GPIO_DISABLED;
-  static uint8_t previousClock = GPIO_DISABLED;
-  if (LedSegments::configured.count > 1) {
-    if (!cleanLEDs()) return;
-    for (uint8_t pin : {previousData, previousClock}) {
-      if (pin != GPIO_DISABLED && perimanGetPinBusType(pin) == ESP32_BUS_TYPE_GPIO) perimanClearPinBus(pin);
-    }
-    previousData = previousClock = GPIO_DISABLED;
-  }
   const LedSegments segments = LedSegments::forStrip(dynamicLedNum);
   if (segments.count > 1) {
-    esp_err_t result = ParallelLedDriver::begin(segments, colorMode != 1);
+    esp_err_t result = ParallelLedDriver::begin(segments, rgbw);
     if (result == ESP_OK) result = ParallelLedDriver::show();
     if (result == ESP_OK) {
       for (uint8_t i = 0; i < segments.count; ++i) {
@@ -320,66 +110,41 @@ void LedManager::initLeds() {
       return;
     }
     Serial.printf("%s initialization failed: %s, using RMT\n", parallelDriverName, esp_err_to_name(result));
+    if (!cleanLEDs()) return;
   }
 #endif
-  switch (colorMode) {
-    case 1:
-      initEsp32();
-      break;
-    case 2:
-    case 3:
-    case 4:
-      initEsp32Rgbw();
-      break;
-    case 5:
-      initEsp32DotStar();
-      break;
+  Serial.println(F("Initializing RMT..."));
+  flushSerial();
+  esp_err_t result = RmtLedDriver::begin(gpioInUse, dynamicLedNum, rgbw);
+  if (result == ESP_OK) result = RmtLedDriver::show();
+  if (result != ESP_OK) {
+    Serial.printf("RMT initialization failed on GPIO%u: %s\n", gpioInUse, esp_err_to_name(result));
+    cleanLEDs();
   }
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  if (ledsEsp32 || ledsEsp32Rgbw || ledsEsp32DotStar) previousData = gpioInUse;
-  if (ledsEsp32DotStar) previousClock = gpioClockInUse;
-#endif
 #else
-  if (gpioInUse == 3) {
-      switch (colorMode) {
-        case 1:
-          initDma();
-          break;
-        case 2:
-        case 3:
-        case 4:
-          initDmaRgbw();
-          break;
-        case 5:
-          initDotStar();
-      }
-    } else if (gpioInUse == 2) {
-      switch (colorMode) {
-        case 1:
-          initUart();
-          break;
-        case 2:
-        case 3:
-        case 4:
-          initUartRgbw();
-          break;
-        case 5:
-          initDotStar();
-      }
-    } else {
-      switch (colorMode) {
-        case 1:
-          initStandard();
-          break;
-        case 2:
-        case 3:
-        case 4:
-          initStandardRgbw();
-          break;
-        case 5:
-          initDotStar();
-      }
+  if (gpioInUse == Esp8266DmaLedDriver::dataPin) {
+    Serial.println(F("Initializing I2S DMA..."));
+    flushSerial();
+    if (!Esp8266DmaLedDriver::begin(dynamicLedNum, rgbw) || !Esp8266DmaLedDriver::show()) {
+      Serial.println(F("I2S DMA LED initialization failed"));
+      Esp8266DmaLedDriver::end();
     }
+  } else if (gpioInUse == Esp8266UartLedDriver::dataPin) {
+    Serial.println(F("Initializing UART1..."));
+    flushSerial();
+    if (!Esp8266UartLedDriver::begin(dynamicLedNum, rgbw) || !Esp8266UartLedDriver::show()) {
+      Serial.println(F("UART1 LED initialization failed"));
+      Esp8266UartLedDriver::end();
+    }
+  } else {
+    Serial.println(F("Initializing bitbang..."));
+    flushSerial();
+    if (!Esp8266BitBangLedDriver::begin(gpioInUse, dynamicLedNum, rgbw)) {
+      Serial.println(F("Bitbang LED initialization failed"));
+    } else if (!Esp8266BitBangLedDriver::show()) {
+      Serial.println(F("Initial bitbang frame interrupted"));
+    }
+  }
 #endif
 }
 
@@ -482,7 +247,7 @@ void LedManager::setColorModeInit(uint8_t newColorMode) {
   if (colorMode != newColorMode) {
     setColorMode(newColorMode);
   }
-  const bool reinit = (newColorMode == 1) != (colorMode == 1) || (newColorMode == 5) != (colorMode == 5);
+  const bool reinit = (newColorMode == 1) != (colorMode == 1) || (newColorMode == DOTSTAR_MODE) != (colorMode == DOTSTAR_MODE);
   colorMode = newColorMode;
   if (reinit) {
     initLeds();
@@ -527,57 +292,23 @@ void LedManager::setWhiteTemp(int wt) {
 }
 
 /**
- * Manage built in LED in GRB color order
- * @param r red
- * @param g green
- * @param b blu
+ * Preserves the status pixel's RGB byte order independently of strip settings.
+ * Skips disabled and conflicting pins. ESP8266 uses its active-low digital LED.
+ * @param r raw red byte
+ * @param g raw green byte
+ * @param b raw blue byte
  */
 void LedManager::manageBuiltInLed(uint8_t r, uint8_t g, uint8_t b) {
-#if !defined(false)
-  if (ledBuiltin != GPIO_DISABLED) {
-    if (ledBuiltin != gpioInUse) {
+  if (ledBuiltin == GPIO_DISABLED || ledBuiltin == gpioInUse) return;
 #if defined(ARDUINO_ARCH_ESP32)
-      int values[4];
-      bool gpioIsUsedForEth = false;
-      if (ethd > 0 && ethd < spiStartIdx) {
-        values[0] = ethernetDevices[ethd].address;
-        values[1] = ethernetDevices[ethd].mdc;
-        values[2] = ethernetDevices[ethd].mdio;
-        values[3] = ethernetDevices[ethd].power;
-      } else if (ethd == spiStartIdx) {
-        values[0] = miso;
-        values[1] = mosi;
-        values[2] = sclk;
-        values[3] = cs;
-      } else if (ethd > spiStartIdx) {
-        int deviceNumber = ethd - spiStartIdx - 1;
-        values[0] = ethernetDevicesSpi[deviceNumber].cs_pin;
-        values[1] = ethernetDevicesSpi[deviceNumber].sclk_sck_pin;
-        values[2] = ethernetDevicesSpi[deviceNumber].miso_pin;
-        values[3] = ethernetDevicesSpi[deviceNumber].mosi_pin;
-      }
-      for (int i = 0; i < 4; i++) {
-        if (values[i] == ledBuiltin) {
-          gpioIsUsedForEth = true;
-          break;
-        }
-      }
-      if (!gpioIsUsedForEth) {
-        if (!ledManager.builtInLed) {
-          ledManager.builtInLed = new NeoPixelBus<NeoRgbFeature, NeoEsp32BitBangWs2812xMethod>(1, ledBuiltin);
-          ledManager.builtInLed->Begin();
-        }
-        ledManager.builtInLed->SetPixelColor(0, RgbColor(r, g, b));
-        ledManager.builtInLed->Show();
-      }
-#else
-      if (r > 0 || g > 0 || b > 0) {
-        digitalWrite(LED_BUILTIN, LOW);
-      } else {
-        digitalWrite(LED_BUILTIN, HIGH);
-      }
+  if (ledBuiltin == relayPin || ledBuiltin == sbPin || ledBuiltin == ldrPin) return;
+  if (colorMode == DOTSTAR_MODE && ledBuiltin == gpioClockInUse) return;
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+  if (ledBuiltin < SOC_GPIO_PIN_COUNT && (LedSegments::activePins & (1ULL << ledBuiltin))) return;
 #endif
-    }
-  }
+  BuiltInLedDriver::show(ledBuiltin, {r, g, b});
+#else
+  if (LED_BUILTIN == gpioInUse || (colorMode == DOTSTAR_MODE && LED_BUILTIN == gpioClockInUse)) return;
+  digitalWrite(LED_BUILTIN, (r || g || b) ? LOW : HIGH);
 #endif
 }

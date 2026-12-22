@@ -22,6 +22,7 @@
 #define GLOW_WORM_LUCIFERIN_EFFECTSMANAGER_H
 
 #include <Arduino.h>
+#include "LedColor.h"
 #include "LedManager.h"
 #include "Globals.h"
 
@@ -34,7 +35,7 @@ private:
     int heatSize = 0;
 
     // Effect state
-    RgbColor color = Wheel(random(0, 255));
+    LedColor::Rgb color = Wheel(random(0, 255));
     unsigned long preMill = 0;
     int position = 0;
     uint8_t hue = 0;
@@ -65,7 +66,12 @@ public:
 
     void colorWipe(byte red, byte green, byte blue);
 
-    static RgbColor Wheel(uint8_t WheelPos);
+    /**
+     * Maps a position on the color wheel to the next effect color.
+     * @param WheelPos position from 0 to 255
+     * @return RGB values before brightness and strip order corrections
+     */
+    static LedColor::Rgb Wheel(uint8_t WheelPos);
 
     void solidRainbow();
 

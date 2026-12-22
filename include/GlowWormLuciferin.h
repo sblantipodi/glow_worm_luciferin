@@ -24,8 +24,6 @@
 #endif
 
 #include <Arduino.h>
-#include <NeoPixelBus.h>
-#include <NeoPixelAnimator.h>
 #include "Version.h"
 #include "Globals.h"
 #if defined(ESP8266)

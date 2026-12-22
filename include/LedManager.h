@@ -21,8 +21,7 @@
 #ifndef GLOW_WORM_LUCIFERIN_LEDMANAGER_H
 #define GLOW_WORM_LUCIFERIN_LEDMANAGER_H
 
-#include <NeoPixelBus.h>
-#include <NeoPixelAnimator.h>
+#include "LedColor.h"
 #include "Globals.h"
 
 constexpr const char *LED_NUM_PARAM = "lednum";
@@ -30,24 +29,11 @@ constexpr const char *LED_NUM_FILENAME = "led_number.json";
 constexpr const char *WHITE_TEMP_PARAM = "whitetemp";
 constexpr const char *WHITE_TEMP_FILENAME = "whitetemp.json";
 constexpr uint8_t WHITE_TEMP_CORRECTION_DISABLE = 65;
+constexpr uint8_t DOTSTAR_MODE = 5;
 
 class LedManager {
 
 public:
-#if defined(ARDUINO_ARCH_ESP32)
-    NeoPixelBus<NeoRgbFeature, NeoEsp32BitBangWs2812xMethod> *builtInLed = NULL;
-    NeoPixelBus<NeoRgbFeature, NeoWs2812xMethod> *ledsEsp32 = NULL; // Hardware, ALL GPIO, yes serial read/write
-    NeoPixelBus<NeoRgbwFeature, NeoSk6812Method> *ledsEsp32Rgbw = NULL; // Hardware, ALL GPIO, yes serial read/write
-    NeoPixelBus<DotStarRgbFeature, DotStarMethod> *ledsEsp32DotStar = NULL; // Hardware, ALL GPIO, yes serial read/write
-#else
-    NeoPixelBus<NeoRgbFeature, Neo800KbpsMethod> *ledsDma = NULL; // Hardware DMA, GPIO3, no serial read, yes serial write
-    NeoPixelBus<NeoRgbwFeature, NeoSk6812Method> *ledsDmaRgbw = NULL; // Hardware DMA, GPIO3, no serial read, yes serial write
-    NeoPixelBus<NeoRgbFeature, NeoEsp8266Uart1800KbpsMethod> *ledsUart = NULL; // Hardware UART, GPIO2, yes serial read/write
-    NeoPixelBus<NeoRgbwFeature, NeoEsp8266Uart1Sk6812Method> *ledsUartRgbw = NULL; // Hardware UART, GPIO2, yes serial read/write
-    NeoPixelBus<NeoRgbFeature, NeoEsp8266BitBangWs2812xMethod> *ledsStandard = NULL; // No hardware, ALL GPIO, yes serial read/write
-    NeoPixelBus<NeoRgbwFeature, NeoEsp8266BitBangSk6812Method> *ledsStandardRgbw = NULL; // No hardware, ALL GPIO, yes serial read/write
-    NeoPixelBus<DotStarRgbFeature, DotStarMethod> *ledsDotStar = NULL; // No hardware, ALL GPIO, yes serial read/write
-#endif
     static constexpr const char *COLOR_MODE_FILENAME = "color_mode.json";
     static constexpr const char *COLOR_ORDER_FILENAME = "color_order.json";
     static constexpr const char *COLOR_MODE_PARAM = "colorMode";
@@ -75,39 +61,25 @@ public:
     uint lastLedUpdate = 10000;
     bool led_state = true;
     uint8_t fireflyEffectInUse;
-    RgbColor startColor;
-    RgbColor endColor;
-    RgbColor currentColor;
+    LedColor::Rgb startColor{};
+    LedColor::Rgb endColor{};
+    LedColor::Rgb currentColor{};
     const uint16_t totalSteps = 100;
     const uint16_t transitionDurationMs = 300;
     uint16_t currentStep = 0;
     bool transitioning = false;
     uint32_t transitionStartTime = 0;
 
-    /** Releases the current output. @return false if the parallel driver could not be stopped safely. */
+    /** Releases the current output. @return false if a driver could not be stopped safely. */
     bool cleanLEDs();
 
-    void initEsp32();
-
-    void initEsp32Rgbw();
-
-    void initEsp32DotStar();
-
-    /** Selects DotStar, a parallel driver for validated segments, or single-strip output on fallback. */
+    /**
+     * Selects DotStar, parallel or single-strip ESP32 output, or the ESP8266 driver
+     * for the configured GPIO. Stops if the previous output cannot be released safely.
+     */
     void initLeds();
 
-    void initStandard();
-
-    void initStandardRgbw();
-
-    void initUart();
-
-    void initUartRgbw();
-
-    void initDma();
-
-    void initDmaRgbw();
-
+    /** Replaces the active strip with a black DotStar frame, logging GPIO or allocation failures. */
     void initDotStar();
 
     /** Submits the logical strip. @return false if the output is unavailable or submission failed. */
@@ -116,9 +88,16 @@ public:
     /** Returns true when the active strip can start a transfer without waiting for its predecessor. */
     bool canShow() const;
 
-    /** @return Microseconds needed by the active one-wire output, including reset time. */
+    /** @return UDP transfer budget in microseconds, including the reset allowance. */
     uint32_t transferTimeUs() const;
 
+    /**
+     * Corrects and orders a pixel in the editable frame. Ignores unavailable pixels.
+     * @param index zero-based LED index across all segments
+     * @param r uncorrected red channel
+     * @param g uncorrected green channel
+     * @param b uncorrected blue channel
+     */
     void setPixelColor(uint16_t index, uint8_t r, uint8_t g, uint8_t b) const;
 
     void setColorMode(int colorModeToUse);
@@ -147,9 +126,20 @@ public:
 
     void flushSerial();
 
+    /**
+     * Updates the separate status LED unless disabled or shared with a strip pin.
+     * @param r raw red byte
+     * @param g raw green byte
+     * @param b raw blue byte
+     */
     static void manageBuiltInLed(uint8_t r, uint8_t g, uint8_t b);
 
-    RgbColor getPixelColor(uint16_t index) const;
+    /**
+     * Reads the editable pixel for effects, even while the previous frame is in flight.
+     * @param index zero-based LED index across all segments
+     * @return the stored color converted to RGB, or black for an unavailable pixel
+     */
+    LedColor::Rgb getPixelColor(uint16_t index) const;
 
     void updateTransition();
 

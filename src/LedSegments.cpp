@@ -20,29 +20,38 @@
 
 #include "LedSegments.h"
 
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+#include <Arduino.h>
+#if defined(ARDUINO_ARCH_ESP32)
 #include "Globals.h"
 #include <driver/gpio.h>
 #include <esp32-hal-periman.h>
 #include <esp_private/esp_gpio_reserve.h>
-#if ARDUINO_USB_CDC_ON_BOOT && (defined(LUCIFERIN_LCD_PARALLEL_SUPPORTED) || defined(LUCIFERIN_PARLIO_SUPPORTED))
+#if ARDUINO_USB_CDC_ON_BOOT
 #include <soc/io_mux_reg.h>
 #endif
 
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
 LedSegments LedSegments::configured;
 uint64_t LedSegments::activePins = 0;
+#endif
 
 namespace {
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
 constexpr uint8_t rgbMode = 1;
 constexpr uint8_t lastRgbwMode = 4;
+#endif
 
 /**
- * Checks the chip's output mask before forming the bit mask for reserved pins.
+ * Checks the chip's output mask and rejects reservations held by other users.
  * @param gpio candidate LED data pin
+ * @param owner optional GPIO tag registered by this caller with Arduino's peripheral manager
  * @return true for an output GPIO available to the firmware
  */
-bool isLedOutput(int gpio) {
-  return GPIO_IS_VALID_OUTPUT_GPIO(gpio) && !esp_gpio_is_reserved(1ULL << gpio);
+bool isLedOutput(int gpio, const char *owner = nullptr) {
+  if (gpio < 0 || gpio >= SOC_GPIO_PIN_COUNT || !GPIO_IS_VALID_OUTPUT_GPIO(gpio)) return false;
+  if (owner && perimanGetPinBusType(gpio) == ESP32_BUS_TYPE_GPIO &&
+      perimanGetPinBusExtraType(gpio) == owner) return true;
+  return !esp_gpio_is_reserved(1ULL << gpio);
 }
 
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
@@ -89,7 +98,36 @@ bool usedByEthernet(int gpio, JsonObjectConst settings) {
 }
 #endif
 }
+#endif
 
+/**
+ * Checks output capability, peripheral ownership and board-specific pin conflicts.
+ * @param pin physical LED output GPIO
+ * @param owner optional Arduino GPIO tag for reusing an existing ESP32 output
+ * @return false for invalid pins or pins in use by another peripheral
+ */
+bool LedPins::canDrive(uint8_t pin, const char *owner) {
+#if defined(ARDUINO_ARCH_ESP32)
+  if (!isLedOutput(pin, owner)) return false;
+#if ARDUINO_USB_CDC_ON_BOOT
+#if CONFIG_IDF_TARGET_ESP32S2
+  if (pin == GPIO_NUM_19 || pin == GPIO_NUM_20) return false;
+#elif defined(USB_INT_PHY0_DM_GPIO_NUM)
+  if (pin == USB_INT_PHY0_DM_GPIO_NUM || pin == USB_INT_PHY0_DP_GPIO_NUM) return false;
+#endif
+#endif
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+  if (usedByEthernet(pin, {})) return false;
+#endif
+  const auto bus = perimanGetPinBusType(pin);
+  return bus == ESP32_BUS_TYPE_INIT || bus == ESP32_BUS_TYPE_GPIO;
+#else
+  (void)owner;
+  return pin < NUM_DIGITAL_PINS && !isFlashInterfacePin(pin);
+#endif
+}
+
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
 bool LedSegments::read(JsonVariantConst rows) {
   LedSegments layout;
   if (!rows.isNull() && (!rows.is<JsonArrayConst>() || rows.size() >= capacity)) return false;

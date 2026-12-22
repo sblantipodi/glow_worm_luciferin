@@ -30,6 +30,20 @@
 static uint32_t usbUartBaud = 0;
 
 /**
+ * Loads the strip GPIOs and color mode before the first status update so the
+ * status LED cannot pulse a saved data or DotStar clock line during boot.
+ * Missing preferences leave the board defaults in place.
+ */
+static void loadStripPinsAndMode() {
+  const String data = bootstrapManager.readValueFromFile(GPIO_FILENAME, GPIO_PARAM);
+  if (!data.isEmpty() && data != ERROR) gpioInUse = data.toInt();
+  const String clock = bootstrapManager.readValueFromFile(GPIO_CLOCK_FILENAME, GPIO_CLOCK_PARAM);
+  if (!clock.isEmpty() && clock != ERROR) gpioClockInUse = clock.toInt();
+  const String mode = bootstrapManager.readValueFromFile(ledManager.COLOR_MODE_FILENAME, ledManager.COLOR_MODE_PARAM);
+  if (!mode.isEmpty() && mode != ERROR && mode.toInt() != 0) colorMode = mode.toInt();
+}
+
+/**
  * Loads the stored pin assignments before selecting the strip outputs,
  * starts the configured transports and restores the lighting state.
  * Logs an error if the ESP32 LDR task cannot be created.
@@ -55,6 +69,7 @@ void setup() {
 #if defined(ARDUINO_ARCH_ESP32) && defined(TARGET_GLOWWORMLUCIFERINFULL)
   NetManager::loadNetworkPreferences();
 #endif
+  loadStripPinsAndMode();
   LedManager::manageBuiltInLed(0, 240, 255);
 
   firmwareVersion = VERSION;
@@ -312,39 +327,21 @@ void ldrTask(void*) {
 #endif
 
 /**
- * Configure LEDs using the stored params
+ * Applies the current strip pins, loads the saved channel order and starts
+ * the LED output. Keeps the ESP8266 status pin clear of both strip signals.
  */
 void configureLeds() {
-  // GPIO pin from configuration storage, overwrite the one saved during initial Arduino Bootstrapper config
-  String gpioFromStorage = bootstrapManager.readValueFromFile(GPIO_FILENAME, GPIO_PARAM);
-  if (!gpioFromStorage.isEmpty() && gpioFromStorage != ERROR) {
-    gpioInUse = gpioFromStorage.toInt();
 #if defined(ESP8266)
-    if (ledBuiltin != GPIO_DISABLED && LED_BUILTIN != gpioInUse) {
-      pinMode(LED_BUILTIN, OUTPUT);
-    }
-#endif
+  if (ledBuiltin != GPIO_DISABLED && LED_BUILTIN != gpioInUse &&
+      (colorMode != DOTSTAR_MODE || LED_BUILTIN != gpioClockInUse)) {
+    pinMode(LED_BUILTIN, OUTPUT);
   }
+#endif
 
   Serial.print(F("GPIO IN USE="));
   Serial.println(gpioInUse);
-
-  // GPIO clock pin from configuration storage
-  String gpioClockFromStorage = bootstrapManager.readValueFromFile(GPIO_CLOCK_FILENAME, GPIO_CLOCK_PARAM);
-  if (!gpioClockFromStorage.isEmpty() && gpioClockFromStorage != ERROR) {
-    gpioClockInUse = gpioClockFromStorage.toInt();
-  }
-
   Serial.print(F("GPIO CLOCK IN USE="));
   Serial.println(gpioClockInUse);
-
-  // Color mode from configuration storage
-  String colorModeFromStorage = bootstrapManager.readValueFromFile(ledManager.COLOR_MODE_FILENAME,
-                                                                   ledManager.COLOR_MODE_PARAM);
-  if (!colorModeFromStorage.isEmpty() && colorModeFromStorage != ERROR && colorModeFromStorage.toInt() != 0) {
-    colorMode = colorModeFromStorage.toInt();
-  }
-
   Serial.print(F("COLOR_MODE IN USE="));
   Serial.println(colorMode);
 

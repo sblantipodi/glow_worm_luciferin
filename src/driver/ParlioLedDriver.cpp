@@ -18,7 +18,7 @@
   along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-#include "ParlioLedDriver.h"
+#include "driver/ParlioLedDriver.h"
 
 #ifdef LUCIFERIN_PARLIO_SUPPORTED
 #include <algorithm>

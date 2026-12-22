@@ -39,6 +39,16 @@
 // GPIO value used to disable optional hardware, including unused strip outputs.
 constexpr uint8_t GPIO_DISABLED = 255;
 
+namespace LedPins {
+  /**
+   * Checks a single-strip or status output before driving the GPIO.
+   * @param pin physical GPIO for RMT, DotStar or the ESP32 status pixel
+   * @param owner optional persistent Arduino GPIO tag identifying the caller's own output
+   * @return true for a usable output free of protected buses and flash wiring
+   */
+  bool canDrive(uint8_t pin, const char *owner = nullptr);
+}
+
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
 #include <ArduinoJson.h>
 

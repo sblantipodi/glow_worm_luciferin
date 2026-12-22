@@ -88,12 +88,13 @@ void EffectsManager::randomColors() {
   }
 }
 
+/** Displays successive fully saturated hues and advances the starting hue. */
 void EffectsManager::rainbowColors() {
   unsigned long curMill = millis();
   if (curMill - preMill >= 20) {
     preMill = curMill;
     for (uint16_t i = 0; i < ledManager.dynamicLedNum; i++) {
-      RgbColor c = HslColor(hue / 255.0f, 1.0f, 0.5f);
+      const auto c = LedColor::rainbow(hue / 255.0f);
       ledManager.setPixelColor(i, c.R, c.G, c.B);
     }
     ledManager.ledShow();
@@ -113,12 +114,17 @@ void EffectsManager::meteor() {
   }
 }
 
+/** Fills the strip with a random color when the waterfall interval expires. */
 void EffectsManager::colorWaterfall() {
   unsigned long curMill = millis();
   if (curMill - preMill >= 400) {
     preMill = curMill;
-    RgbColor c = RgbColor(random(0, 255), random(0, 255), random(0, 255));
-    for (uint16_t i = 0; i < ledManager.dynamicLedNum; i++) { ledManager.setPixelColor(i, c.R, c.G, c.B); }
+    const uint8_t r = random(0, 255);
+    const uint8_t g = random(0, 255);
+    const uint8_t b = random(0, 255);
+    for (uint16_t i = 0; i < ledManager.dynamicLedNum; i++) {
+      ledManager.setPixelColor(i, r, g, b);
+    }
     ledManager.ledShow();
     delay(20);
   }
@@ -140,6 +146,7 @@ void EffectsManager::randomMarquee() {
   }
 }
 
+/** Lights every third pixel with its rainbow hue and advances the marquee. */
 void EffectsManager::rainbowMarquee() {
   unsigned long curMill = millis();
   if (curMill - preMill >= 150) {
@@ -148,7 +155,7 @@ void EffectsManager::rainbowMarquee() {
       if (i % 3 == currentPixel % 3) {
         float h = (i * 256.0f / ledManager.dynamicLedNum + hue) / 256.0f;
         h -= floorf(h);
-        RgbColor c = HslColor(h, 1.0f, 0.5f);
+        const auto c = LedColor::rainbow(h);
         ledManager.setPixelColor(i, c.R, c.G, c.B);
       } else {
         ledManager.setPixelColor(i, 0, 0, 0);
@@ -161,6 +168,7 @@ void EffectsManager::rainbowMarquee() {
 }
 
 
+/** Draws one full rainbow along the strip and advances its hue at the effect interval. */
 void EffectsManager::pulsing_rainbow() {
   unsigned long curMill = millis();
   if (curMill - preMill >= 20) {
@@ -168,7 +176,7 @@ void EffectsManager::pulsing_rainbow() {
     for (uint16_t i = 0; i < ledManager.dynamicLedNum; i++) {
       float h = (hue + (i * 256.0f / ledManager.dynamicLedNum)) / 256.0f;
       h = fmodf(h, 1.0f);
-      RgbColor c = HslColor(h, 1.0f, 0.5f);
+      const auto c = LedColor::rainbow(h);
       ledManager.setPixelColor(i, c.R, c.G, c.B);
     }
     ledManager.ledShow();
@@ -176,12 +184,13 @@ void EffectsManager::pulsing_rainbow() {
   }
 }
 
+/** Displays successive hues on the strip at the slower Christmas effect interval. */
 void EffectsManager::christmas() {
   unsigned long curMill = millis();
   if (curMill - preMill >= 300) {
     preMill = curMill;
     for (uint16_t i = 0; i < ledManager.dynamicLedNum; i++) {
-      RgbColor c = HslColor(hue / 255.0f, 1.0f, 0.5f);
+      const auto c = LedColor::rainbow(hue / 255.0f);
       ledManager.setPixelColor(i, c.R, c.G, c.B);
       hue++;
     }
@@ -189,24 +198,16 @@ void EffectsManager::christmas() {
   }
 }
 
-/**
- * Twinkle effect
- * @param count config effect param
- * @param speedDelay config effect param
- * @param onlyOne config effect param
- * @param ledManager.dynamicLedNum config effect param
- */
+/** Lights one random pixel, then dims the current editable colors before displaying the frame. */
 void EffectsManager::twinkleRandom() {
   unsigned long curMill = millis();
   if (curMill - preMill >= 200) {
     preMill = curMill;
     int pixelIndex = random(ledManager.dynamicLedNum);
-    RgbColor c = RgbColor(random(256), random(256), random(256));
-    ledManager.setPixelColor(pixelIndex, c.R, c.G, c.B);
+    ledManager.setPixelColor(pixelIndex, random(256), random(256), random(256));
     for (uint16_t i = 0; i < ledManager.dynamicLedNum; i++) {
-      RgbColor currentColor = ledManager.getPixelColor(i);
-      RgbColor dimColor = RgbColor(currentColor.R / 1.05, currentColor.G / 1.05, currentColor.B / 1.05);
-      ledManager.setPixelColor(i, dimColor.R, dimColor.G, dimColor.B);
+      const auto c = ledManager.getPixelColor(i);
+      ledManager.setPixelColor(i, c.R / 1.05, c.G / 1.05, c.B / 1.05);
     }
     ledManager.ledShow();
   }
@@ -232,19 +233,14 @@ byte * WheelByte(byte WheelPos) {
   return c;
 }
 
-// Input a value 0 to 255 to get a color value.
-// The colours are a transition r - g - b - back to r.
-RgbColor EffectsManager::Wheel(uint8_t WheelPos) {
-  WheelPos = 255 - WheelPos;
-  if (WheelPos < 85) {
-    return RgbColor(255 - WheelPos * 3, 0, WheelPos * 3);
-  } else if (WheelPos < 170) {
-    WheelPos -= 85;
-    return RgbColor(0, WheelPos * 3, 255 - WheelPos * 3);
-  } else {
-    WheelPos -= 170;
-    return RgbColor(WheelPos * 3, 255 - WheelPos * 3, 0);
-  }
+LedColor::Rgb EffectsManager::Wheel(uint8_t WheelPos) {
+  constexpr uint8_t sector = 85;
+  const uint8_t position = WheelPos == 0 ? 0 : UINT8_MAX - WheelPos;
+  const uint8_t rising = (position % sector) * 3;
+  const uint8_t falling = UINT8_MAX - rising;
+  if (position < sector) return {falling, 0, rising};
+  if (position < 2 * sector) return {0, rising, falling};
+  return {rising, falling, 0};
 }
 
 void EffectsManager::colorWipe(byte rw, byte gw, byte bw) {
@@ -368,14 +364,14 @@ void EffectsManager::rainbow(boolean slowdown) {
 }
 
 /**
- * Solid rainbow effect
+ * Displays one uniform hue per frame and wraps after ten turns of the color wheel.
  */
 void EffectsManager::solidRainbow() {
   if (xSolidRainbow <= 9) { //9 cycles of rainbow color
-    if (ySolidRainbow < 360) {//360 shades - NeoPixelBus uses float
+    if (ySolidRainbow < 360) {
       if (millis() - lastAnim >= 100) {
         lastAnim = millis();
-        RgbColor rgb = RgbColor(HslColor(ySolidRainbow / 360.0f, 1.0f, 0.25f));
+        const auto rgb = LedColor::rainbow(ySolidRainbow / 360.0f, 0.25f);
         for (int i = 0; i < ledManager.dynamicLedNum; i++) {
           ledManager.setPixelColor(i, rgb.R, rgb.G, rgb.B);
         }

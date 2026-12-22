@@ -19,112 +19,74 @@
 */
 
 #include "LedManager.h"
-#include "../include/ParallelLedDriver.h"
+#include "driver/DotStarLedDriver.h"
+#include "driver/Esp8266BitBangLedDriver.h"
+#include "driver/Esp8266DmaLedDriver.h"
+#include "driver/Esp8266UartLedDriver.h"
+#include "driver/RmtLedDriver.h"
+#include "driver/ParallelLedDriver.h"
+
+namespace {
+constexpr uint8_t rgbMode = 1;
+constexpr uint8_t accurateRgbwMode = 2;
+constexpr uint8_t rgbwWithoutWhiteMode = 4;
+}
 
 /**
- * Polls the active strip or parallel segments independently of the status LED.
+ * Polls the active output, including ESP8266 DMA completion or bitbang reset.
  * @return true when a transfer can start without waiting for a previous frame
  */
 bool LedManager::canShow() const {
+  if (colorMode == DOTSTAR_MODE) return DotStarLedDriver::canShow();
 #if defined(ARDUINO_ARCH_ESP32)
-  if (ledsEsp32) return ledsEsp32->CanShow();
-  if (ledsEsp32Rgbw) return ledsEsp32Rgbw->CanShow();
-  if (ledsEsp32DotStar) return ledsEsp32DotStar->CanShow();
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  return ParallelLedDriver::canShow();
-#else
-  return false;
+  if (LedSegments::activePins) return ParallelLedDriver::canShow();
 #endif
+  return RmtLedDriver::canShow();
 #else
-  if (ledsDma) return ledsDma->CanShow();
-  if (ledsDmaRgbw) return ledsDmaRgbw->CanShow();
-  if (ledsUart) return ledsUart->CanShow();
-  if (ledsUartRgbw) return ledsUartRgbw->CanShow();
-  if (ledsStandard) return ledsStandard->CanShow();
-  if (ledsStandardRgbw) return ledsStandardRgbw->CanShow();
-  return ledsDotStar && ledsDotStar->CanShow();
+  if (gpioInUse == Esp8266DmaLedDriver::dataPin) return Esp8266DmaLedDriver::canShow();
+  if (gpioInUse == Esp8266UartLedDriver::dataPin) return Esp8266UartLedDriver::canShow();
+  return Esp8266BitBangLedDriver::canShow();
 #endif
 }
 
 /**
- * Estimates the wire time for the current one-wire output. Parallel transfers
- * take as long as their longest segment, including the shared reset.
- * @return microseconds per frame for WS2812x or SK6812
+ * Estimates the UDP budget for the active one-wire output. Parallel transfers
+ * take as long as their longest segment. Single strips retain the reset allowance.
+ * @return nominal microseconds per frame, excluding retries, or zero if inactive
  */
 uint32_t LedManager::transferTimeUs() const {
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  const uint32_t parallelUs = ParallelLedDriver::transferTimeUs();
-  if (parallelUs) return parallelUs;
+  if (LedSegments::activePins) return ParallelLedDriver::transferTimeUs();
 #endif
-  constexpr uint32_t rgbPixelUs = 30;
-  constexpr uint32_t rgbwPixelUs = 40;
-  constexpr uint32_t rgbResetUs = 300;
-  constexpr uint32_t rgbwResetUs = 80;
-  return colorMode == 1 ? rgbPixelUs * dynamicLedNum + rgbResetUs : rgbwPixelUs * dynamicLedNum + rgbwResetUs;
+#if defined(ARDUINO_ARCH_ESP32)
+  return RmtLedDriver::transferTimeUs();
+#else
+  if (gpioInUse == Esp8266UartLedDriver::dataPin) return Esp8266UartLedDriver::transferTimeUs();
+  if (gpioInUse == Esp8266DmaLedDriver::dataPin) return Esp8266DmaLedDriver::transferTimeUs();
+  return Esp8266BitBangLedDriver::transferTimeUs();
+#endif
 }
 
 /**
  * Submits the prepared logical strip, waiting for the previous transfer if needed.
- * @return false if no ESP32 output is available or parallel submission fails
+ * DotStar finishes synchronously so UDP can measure the transfer duration.
+ * ESP8266 I2S submits asynchronously and UART1 leaves the last characters queued.
+ * Bitbang reports failure when all retries are interrupted.
+ * @return false if the active strip is unavailable or submission fails
  */
 bool LedManager::ledShow() const {
+  if (colorMode == DOTSTAR_MODE) return DotStarLedDriver::show();
 #if defined(ARDUINO_ARCH_ESP32)
-  if (ledsEsp32) {
-    ledsEsp32->Show();
-  } else if (ledsEsp32Rgbw) {
-    ledsEsp32Rgbw->Show();
-  } else if (ledsEsp32DotStar) {
-    ledsEsp32DotStar->Show();
-  } else {
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-    return ParallelLedDriver::show() == ESP_OK;
-#else
-    return false;
+  if (LedSegments::activePins) return ParallelLedDriver::show() == ESP_OK;
 #endif
-  }
+  return RmtLedDriver::show() == ESP_OK;
 #else
-  if (gpioInUse == 3) {
-    switch (colorMode) {
-      case 1:
-        ledsDma->Show();
-        break;
-      case 2:
-      case 3:
-      case 4:
-        ledsDmaRgbw->Show();
-        break;
-      case 5:
-        ledsDotStar->Show();
-    }
-  } else if (gpioInUse == 2) {
-    switch (colorMode) {
-      case 1:
-        ledsUart->Show();
-        break;
-      case 2:
-      case 3:
-      case 4:
-        ledsUartRgbw->Show();
-        break;
-      case 5:
-        ledsDotStar->Show();
-    }
-  } else {
-    switch (colorMode) {
-      case 1:
-        ledsStandard->Show();
-        break;
-      case 2:
-      case 3:
-      case 4:
-        ledsStandardRgbw->Show();
-        break;
-      case 5:
-        ledsDotStar->Show();
-    }
-  }
+  if (gpioInUse == Esp8266DmaLedDriver::dataPin) return Esp8266DmaLedDriver::show();
+  if (gpioInUse == Esp8266UartLedDriver::dataPin) return Esp8266UartLedDriver::show();
+  return Esp8266BitBangLedDriver::show();
 #endif
-  return true;
 }
 
 /**
@@ -166,69 +128,6 @@ uint8_t applyBrightnessCorrection(uint8_t c) {
   return v > 255 ? 255 : (uint8_t)v;
 }
 
-/**
- * Set color order for RGB
- * @param r color channel
- * @param g color channel
- * @param b color channel
- * @return rgb
- */
-RgbColor setColorOrder(uint8_t r, uint8_t g, uint8_t b) {
-  switch (colorOrder) {
-    case 1: return RgbColor(g, r, b);
-    case 2: return RgbColor(r, g, b);
-    case 3: return RgbColor(b, g, r);
-    case 4: return RgbColor(b, r, g);
-    case 5: return RgbColor(r, b, g);
-    case 6: return RgbColor(g, b, r);
-    default: return RgbColor(r, g, b);
-  }
-}
-
-/**
- * Set color order for RGBW
- * @param r color channel
- * @param g color channel
- * @param b color channel
- * @param w color channel
- * @return rgb
- */
-RgbwColor setColorOrderWhite(uint8_t r, uint8_t g, uint8_t b, uint8_t w) {
-  switch (colorOrder) {
-    case 1: return RgbwColor(g, r, b, w);
-    case 2: return RgbwColor(r, g, b, w);
-    case 3: return RgbwColor(b, g, r, w);
-    case 4: return RgbwColor(b, r, g, w);
-    case 5: return RgbwColor(r, b, g, w);
-    case 6: return RgbwColor(g, b, r, w);
-    // Swap white channel g, r, b, w
-    case 7: return RgbwColor(g, r, w, b);
-    case 8: return RgbwColor(g, w, b, r);
-    case 9: return RgbwColor(w, r, b, g);
-    // Swap white channel r, g, b, w
-    case 10: return RgbwColor(r, g, w, b);
-    case 11: return RgbwColor(r, w, b, g);
-    case 12: return RgbwColor(w, g, b, r);
-    // Swap white channel b, g, r, w
-    case 13: return RgbwColor(b, g, w, r);
-    case 14: return RgbwColor(b, w, r, g);
-    case 15: return RgbwColor(w, g, r, b);
-    // Swap white channel b, r, g, w
-    case 16: return RgbwColor(b, r, w, g);
-    case 17: return RgbwColor(b, w, g, r);
-    case 18: return RgbwColor(w, r, g, b);
-    // Swap white channel r, b, g, w
-    case 19: return RgbwColor(r, b, w, g);
-    case 20: return RgbwColor(r, w, g, b);
-    case 21: return RgbwColor(w, b, g, r);
-    // Swap white channel g, b, r, w
-    case 22: return RgbwColor(g, b, w, r);
-    case 23: return RgbwColor(g, w, r, b);
-    case 24: return RgbwColor(w, b, r, g);
-    default: return RgbwColor(r, g, b, w);
-  }
-}
-
 uint16_t lastKelvin = 0;
 byte colorCorrectionRGB[] = {0, 0, 0};
 
@@ -238,9 +137,9 @@ byte colorCorrectionRGB[] = {0, 0, 0};
  * @param r red channel
  * @param g green channel
  * @param b blue channel
- * @return RGB color
+ * @return RGB channels in the configured strip order
  */
-RgbColor calculateRgbMode(uint8_t r, uint8_t g, uint8_t b) {
+static LedColor::Rgb calculateRgbMode(uint8_t r, uint8_t g, uint8_t b) {
   if (whiteTempInUse != WHITE_TEMP_CORRECTION_DISABLE
     && (framerate == 0 && framerateSerial == 0)) {
     if (lastKelvin != whiteTempInUse) {
@@ -251,9 +150,9 @@ RgbColor calculateRgbMode(uint8_t r, uint8_t g, uint8_t b) {
     rgb[0] = ((uint16_t) colorCorrectionRGB[0] * r) / 255; // correct R
     rgb[1] = ((uint16_t) colorCorrectionRGB[1] * g) / 255; // correct G
     rgb[2] = ((uint16_t) colorCorrectionRGB[2] * b) / 255; // correct B
-    return setColorOrder(applyBrightnessCorrection(rgb[0]), applyBrightnessCorrection(rgb[1]), applyBrightnessCorrection(rgb[2]));
+    return LedColor::orderRgb(colorOrder, applyBrightnessCorrection(rgb[0]), applyBrightnessCorrection(rgb[1]), applyBrightnessCorrection(rgb[2]));
   } else {
-    return setColorOrder(applyBrightnessCorrection(r), applyBrightnessCorrection(g), applyBrightnessCorrection(b));
+    return LedColor::orderRgb(colorOrder, applyBrightnessCorrection(r), applyBrightnessCorrection(g), applyBrightnessCorrection(b));
   }
 }
 
@@ -264,17 +163,17 @@ RgbColor calculateRgbMode(uint8_t r, uint8_t g, uint8_t b) {
  * @param r red channel
  * @param g green channel
  * @param b blue channel
- * @return RGBW color
+ * @return RGBW channels in the configured strip order
  */
-RgbwColor calculateRgbwMode(uint8_t r, uint8_t g, uint8_t b) {
+static LedColor::Rgbw calculateRgbwMode(uint8_t r, uint8_t g, uint8_t b) {
   uint8_t w;
   w = r < g ? (r < b ? r : b) : (g < b ? g : b);
-  if (colorMode == 2) {
+  if (colorMode == accurateRgbwMode) {
     // subtract white in accurate mode
     r -= w;
     g -= w;
     b -= w;
-  } else if (colorMode == 4) {
+  } else if (colorMode == rgbwWithoutWhiteMode) {
     // RGB only, turn off white led
     w = 0;
   }
@@ -288,161 +187,73 @@ RgbwColor calculateRgbwMode(uint8_t r, uint8_t g, uint8_t b) {
     rgb[0] = ((uint16_t) colorCorrectionRGB[0] * r) / 255; // correct R
     rgb[1] = ((uint16_t) colorCorrectionRGB[1] * g) / 255; // correct G
     rgb[2] = ((uint16_t) colorCorrectionRGB[2] * b) / 255; // correct B
-    return setColorOrderWhite(applyBrightnessCorrection(rgb[0]), applyBrightnessCorrection(rgb[1]), applyBrightnessCorrection(rgb[2]), applyBrightnessCorrection(w));
+    return LedColor::orderRgbw(colorOrder, applyBrightnessCorrection(rgb[0]), applyBrightnessCorrection(rgb[1]), applyBrightnessCorrection(rgb[2]), applyBrightnessCorrection(w));
   } else {
-    return setColorOrderWhite(applyBrightnessCorrection(r), applyBrightnessCorrection(g), applyBrightnessCorrection(b), applyBrightnessCorrection(w));
+    return LedColor::orderRgbw(colorOrder, applyBrightnessCorrection(r), applyBrightnessCorrection(g), applyBrightnessCorrection(b), applyBrightnessCorrection(w));
   }
 }
 
 /**
- * Applies the current color corrections and writes a logical pixel to the
- * active strip buffer. Ignores indices outside the strip.
+ * Locates a writable pixel in the active one-wire buffer, separate from in-flight DMA.
  * @param index zero-based LED index across all segments
- * @param rToOrder red channel
- * @param gToOrder green channel
- * @param bToOrder blue channel
+ * @param pixelSize number of ordered bytes to write
+ * @return writable pixel bytes or nullptr if the output or index is unavailable
+ */
+static uint8_t *editablePixel(uint16_t index, size_t pixelSize) {
+#if defined(ESP8266)
+  if (gpioInUse == Esp8266DmaLedDriver::dataPin) return Esp8266DmaLedDriver::pixel(index, pixelSize);
+  if (gpioInUse == Esp8266UartLedDriver::dataPin) return Esp8266UartLedDriver::pixel(index, pixelSize);
+  return Esp8266BitBangLedDriver::pixel(index, pixelSize);
+#else
+#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
+  if (LedSegments::activePins) return ParallelLedDriver::pixel(index);
+#endif
+  return RmtLedDriver::pixel(index, pixelSize);
+#endif
+}
+
+/**
+ * Applies color corrections once and writes the editable buffer of the active output,
+ * including the RGB bytes of a DotStar pixel.
+ * Ignores unavailable pixels, unsupported modes and indices outside the strip.
+ * @param index zero-based LED index across all segments
+ * @param rToOrder uncorrected red channel
+ * @param gToOrder uncorrected green channel
+ * @param bToOrder uncorrected blue channel
  */
 void LedManager::setPixelColor(uint16_t index, uint8_t rToOrder, uint8_t gToOrder, uint8_t bToOrder) const {
-  if (index >= dynamicLedNum) {
-    return;
-  }
-  RgbColor rgbColor;
-  RgbwColor rgbwColor;
-  switch (colorMode) {
-    case 1:
-      rgbColor = calculateRgbMode(rToOrder, gToOrder, bToOrder);
-      break;
-    case 2:
-    case 3:
-    case 4:
-      rgbwColor = calculateRgbwMode(rToOrder, gToOrder, bToOrder);
-      break;
-    case 5:
-      rgbColor = calculateRgbMode(rToOrder, gToOrder, bToOrder);
-      break;
-    default:
+  if (index >= dynamicLedNum) return;
+  if (colorMode == rgbMode || colorMode == DOTSTAR_MODE) {
+    const auto rgb = calculateRgbMode(rToOrder, gToOrder, bToOrder);
+    if (colorMode == DOTSTAR_MODE) {
+      DotStarLedDriver::setPixel(index, rgb);
       return;
-  }
-#if defined(ARDUINO_ARCH_ESP32)
-  if (ledsEsp32) {
-    ledsEsp32->SetPixelColor(index, rgbColor);
-  } else if (ledsEsp32Rgbw) {
-    ledsEsp32Rgbw->SetPixelColor(index, rgbwColor);
-  } else if (ledsEsp32DotStar) {
-    ledsEsp32DotStar->SetPixelColor(index, rgbColor);
-  }
-#ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  else if (uint8_t *pixel = ParallelLedDriver::pixel(index)) {
-    if (colorMode == 1) NeoRgbFeature::applyPixelColor(pixel, 0, rgbColor);
-    else NeoRgbwFeature::applyPixelColor(pixel, 0, rgbwColor);
-  }
-#endif
-#else
-  if (gpioInUse == 3) {
-    switch (colorMode) {
-      case 1:
-        ledsDma->SetPixelColor(index, rgbColor); break;
-      case 2:
-      case 3:
-      case 4:
-        ledsDmaRgbw->SetPixelColor(index, rgbwColor); break;
-      case 5:
-        ledsDotStar->SetPixelColor(index, rgbColor); break;
     }
-  } else if (gpioInUse == 2) {
-    switch (colorMode) {
-      case 1:
-        ledsUart->SetPixelColor(index, rgbColor); break;
-      case 2:
-      case 3:
-      case 4:
-        ledsUartRgbw->SetPixelColor(index, rgbwColor); break;
-      case 5:
-        ledsDotStar->SetPixelColor(index, rgbColor); break;
-    }
-  } else {
-    switch (colorMode) {
-      case 1:
-        ledsStandard->SetPixelColor(index, rgbColor); break;
-        break;
-      case 2:
-      case 3:
-      case 4:
-        ledsStandardRgbw->SetPixelColor(index, rgbwColor); break;
-        break;
-      case 5:
-        ledsDotStar->SetPixelColor(index, rgbColor); break;
-    }
+    if (uint8_t *pixel = editablePixel(index, sizeof(rgb))) LedColor::write(pixel, rgb);
+  } else if (colorMode >= accurateRgbwMode && colorMode <= rgbwWithoutWhiteMode) {
+    const auto rgbw = calculateRgbwMode(rToOrder, gToOrder, bToOrder);
+    if (uint8_t *pixel = editablePixel(index, sizeof(rgbw))) LedColor::write(pixel, rgbw);
   }
-#endif
 }
 
-/**
- * Removes the stored white contribution from the three color channels.
- * @param colorRGBW pixel read from the RGBW buffer
- * @return RGB values clamped at zero
- */
-RgbColor convertRgbwToRgb(RgbwColor colorRGBW) {
-  uint8_t red = max(0, colorRGBW.R - colorRGBW.W);
-  uint8_t green = max(0, colorRGBW.G - colorRGBW.W);
-  uint8_t blue = max(0, colorRGBW.B - colorRGBW.W);
-  return RgbColor(red, green, blue);
-}
-
-/**
- * Reads the current editable color for effects, including during DMA.
- * @param index zero-based LED index across all segments
- * @return the stored color converted to RGB, or black for an unavailable pixel
- */
-RgbColor LedManager::getPixelColor(uint16_t index) const {
-  if (index >= dynamicLedNum) return RgbColor(0, 0, 0);
+LedColor::Rgb LedManager::getPixelColor(uint16_t index) const {
+  if (index >= dynamicLedNum) return {};
+  if (colorMode == DOTSTAR_MODE) return DotStarLedDriver::getPixel(index);
 #if defined(ARDUINO_ARCH_ESP32)
-  if (ledsEsp32) return ledsEsp32->GetPixelColor(index);
-  if (ledsEsp32Rgbw) return convertRgbwToRgb(ledsEsp32Rgbw->GetPixelColor(index));
-  if (ledsEsp32DotStar) return ledsEsp32DotStar->GetPixelColor(index);
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
-  if (const uint8_t *pixel = ParallelLedDriver::pixel(index)) {
-    if (colorMode == 1) return NeoRgbFeature::retrievePixelColor(pixel, 0);
-    return convertRgbwToRgb(NeoRgbwFeature::retrievePixelColor(pixel, 0));
+  if (LedSegments::activePins) {
+    const uint8_t *pixel = ParallelLedDriver::pixel(index);
+    if (!pixel) return {};
+    if (colorMode == rgbMode) return LedColor::readRgb(pixel);
+    return LedColor::toRgb(LedColor::readRgbw(pixel));
   }
 #endif
+  return RmtLedDriver::getPixel(index);
 #else
-  if (gpioInUse == 3) {
-    switch (colorMode) {
-      case 1:
-        return ledsDma->GetPixelColor(index);
-      case 2:
-      case 3:
-      case 4:
-        return convertRgbwToRgb(ledsDmaRgbw->GetPixelColor(index));
-      case 5:
-        return ledsDotStar->GetPixelColor(index);
-    }
-  } else if (gpioInUse == 2) {
-    switch (colorMode) {
-      case 1:
-        return ledsUart->GetPixelColor(index);
-      case 2:
-      case 3:
-      case 4:
-        return convertRgbwToRgb(ledsUartRgbw->GetPixelColor(index));
-      case 5:
-        return ledsDotStar->GetPixelColor(index);
-    }
-  } else {
-    switch (colorMode) {
-      case 1:
-        return ledsStandard->GetPixelColor(index);
-      case 2:
-      case 3:
-      case 4:
-        return convertRgbwToRgb(ledsStandardRgbw->GetPixelColor(index));
-      case 5:
-        return ledsDotStar->GetPixelColor(index);
-    }
-  }
+  if (gpioInUse == Esp8266DmaLedDriver::dataPin) return Esp8266DmaLedDriver::getPixel(index);
+  if (gpioInUse == Esp8266UartLedDriver::dataPin) return Esp8266UartLedDriver::getPixel(index);
+  return Esp8266BitBangLedDriver::getPixel(index);
 #endif
-  return RgbColor(0,0,0);
 }
 
 /**
@@ -470,7 +281,7 @@ void LedManager::setColor(uint8_t inR, uint8_t inG, uint8_t inB) {
 }
 
 /**
- * Displays the next due blend step and clears the transition flags at the end.
+ * Interpolates and displays the next due solid color, clearing the transition flags at the end.
  */
 void LedManager::updateTransition() {
   if (!transitioning) return;
@@ -489,7 +300,7 @@ void LedManager::updateTransition() {
   if (step <= currentStep) return; // next step not due yet
   currentStep = (uint16_t) step;
   float ratio = (float) currentStep / (float) (totalSteps - 1);
-  currentColor = RgbColor::LinearBlend(startColor, endColor, ratio);
+  currentColor = LedColor::blend(startColor, endColor, ratio);
   for (int i = 0; i < ledManager.dynamicLedNum; i++) {
     ledManager.setPixelColor(i, currentColor.R, currentColor.G, currentColor.B);
   }
@@ -497,10 +308,11 @@ void LedManager::updateTransition() {
 }
 
 /**
- * Set led strip color
- * @param inR red color
- * @param inG green color
- * @param inB blu color
+ * Starts a solid transition or fills the strip without changing the selected effect.
+ * Streaming owns the strip while active and ignores this request.
+ * @param inR red channel
+ * @param inG green channel
+ * @param inB blue channel
  */
 void LedManager::setColorNoSolid(uint8_t inR, uint8_t inG, uint8_t inB) {
   if (effect != Effect::GlowWorm && effect != Effect::GlowWormWifi) {
@@ -513,7 +325,7 @@ void LedManager::setColorNoSolid(uint8_t inR, uint8_t inG, uint8_t inB) {
         if (ledManager.transitioning) {
           ledManager.startColor = ledManager.currentColor;
         }
-        ledManager.endColor = RgbColor(inR, inG, inB);
+        ledManager.endColor = {inR, inG, inB};
         ledManager.currentStep = 0;
         ledManager.transitionStartTime = millis();
         temporaryDisableImprove = ledManager.transitioning = true;
