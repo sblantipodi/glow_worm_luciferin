@@ -1,6 +1,6 @@
 {
   "name": "Glow Worm Luciferin LIGHT",
-  "version": "6.0.56",
+  "version": "6.0.79",
   "builds": [
     {
       "chipFamily": "ESP8266",
