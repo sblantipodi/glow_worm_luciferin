@@ -33,10 +33,38 @@
 static char jsonPrefs[512];
 #endif
 
+namespace {
+constexpr char OTA_UPLOAD_PATH[] = "/update";
+constexpr char OTA_SIGNATURE_HEADER[] = "X-Luciferin-OTA-Signed";
+constexpr char OTA_SIGNATURE_SUPPORTED[] = "1";
+
+enum class UploadState : uint8_t { Idle, Receiving, Ready, Failed };
+UploadState otaUploadState = UploadState::Idle;
+size_t otaUploadBytes = 0;
+
+/** Cancels an incomplete HTTP upload and releases the native update buffer. */
+void cancelOtaUpload() {
+  if (otaUploadState == UploadState::Receiving || otaUploadState == UploadState::Ready) {
+#if defined(ESP8266)
+    // HTTP writes leave at least one byte of capacity, so end() always aborts.
+    Update.end();
+#else
+    Update.abort();
+#endif
+  }
+  otaUploadState = UploadState::Failed;
+}
+} // namespace
+
 /**
- * Registers HTTP GET endpoints, including the cumulative UDP streaming counters.
+ * Registers the settings, UDP streaming counters, and signed OTA capabilities.
  */
 void NetManager::listenOnHttpGet() {
+  processUpdate();
+  server.on(OTA_UPLOAD_PATH, HTTP_GET, []() {
+    server.sendHeader(OTA_SIGNATURE_HEADER, OTA_SIGNATURE_SUPPORTED);
+    server.send(200, F("text/plain"), F(""));
+  });
   server.on(F("/"), []() {
     stopUDP();
     server.send_P(200, PSTR("text/html"), settingsPage, sizeof(settingsPage) - 1);
@@ -228,16 +256,40 @@ bool NetManager::processSetIp() {
 }
 
 /**
- * Enables firmware uploads over HTTP. The upload handler reports the result
- * and requests a restart when the upload ends.
- * @return true after registering the handler, before the upload begins
+ * Registers the HTTP upload route once. A complete multipart request is verified
+ * before reporting success and rebooting. Failed or aborted uploads can be retried.
+ * @return true when the route is registered
  */
 bool NetManager::processUpdate() {
-  Serial.println(F("Starting web server"));
+  if (firmwareUpgrade) return true;
   server.on(
-    "/update",
+    OTA_UPLOAD_PATH,
     HTTP_POST,
     []() {
+      const bool ok = otaUploadState == UploadState::Ready && Update.end(true);
+      if (!ok) {
+        Update.printError(Serial);
+        cancelOtaUpload();
+      }
+      otaUploadState = UploadState::Idle;
+      server.sendHeader(F("Connection"), F("close"));
+      server.send(ok ? 200 : 500, F("text/plain"), ok ? F("OK") : F("KO"));
+      if (!ok) return;
+
+      Serial.printf("Update success: %u bytes\n", static_cast<unsigned>(otaUploadBytes));
+      if (mqttIP.length() > 0) {
+        BootstrapManager::publish(netManager.updateResultStateTopic.c_str(), deviceName.c_str(), false);
+      } else {
+#if defined(ESP8266)
+        if (netManager.remoteIpForUdp.isSet()) {
+#else
+        if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
+#endif
+          netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, deviceName.c_str());
+        }
+      }
+      delay(DELAY_200);
+      Helpers::safeRestart();
     },
     []() {
       HTTPUpload &upload = server.upload();
@@ -245,62 +297,44 @@ bool NetManager::processUpdate() {
       esp_task_wdt_reset();
 #endif
       if (upload.status == UPLOAD_FILE_START) {
-        String contentLength = server.header("Content-Length");
-        updateSize = 480000; // unknown for ESP8266
-#if defined(ARDUINO_ARCH_ESP32)
-        updateSize = UPDATE_SIZE_UNKNOWN;
-#endif
-        updateSize = contentLength.length() > 0 ? contentLength.toInt() : updateSize;
-        Serial.printf("Update start: %s\n", upload.filename.c_str());
-        if (!Update.begin(updateSize)) {
-          Update.printError(Serial);
-          server.send(500, "text/plain", "Update begin failed");
+        if (otaUploadState != UploadState::Idle) {
+          cancelOtaUpload();
+          return;
         }
+#if defined(ESP8266)
+        // Use the entire multipart length as a strict upper bound. This keeps
+        // the compressed image near the end of the staging area for eboot.
+        const size_t capacity = upload.contentLength;
+#else
+        const size_t capacity = UPDATE_SIZE_UNKNOWN;
+#endif
+        otaUploadBytes = 0;
+        Serial.printf("Update start: %s\n", upload.filename.c_str());
+        otaUploadState = Update.begin(capacity, U_FLASH) ? UploadState::Receiving : UploadState::Failed;
       } else if (upload.status == UPLOAD_FILE_WRITE) {
-#if defined(ARDUINO_ARCH_ESP32)
-        esp_task_wdt_reset();
+        if (otaUploadState != UploadState::Receiving) return;
+#if defined(ESP8266)
+        if (upload.currentSize >= Update.size() - otaUploadBytes) {
+          cancelOtaUpload();
+          return;
+        }
 #endif
         if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
           Update.printError(Serial);
+          cancelOtaUpload();
+        } else {
+          otaUploadBytes += upload.currentSize;
         }
       } else if (upload.status == UPLOAD_FILE_END) {
-        server.sendHeader("Connection", "close");
-        bool ok = Update.end(true);
-        if (ok) {
-          Serial.printf("Update success: %u bytes\n", upload.totalSize);
-          server.send(200, "text/plain", "OK");
-        } else {
-          Update.printError(Serial);
-          server.send(500, "text/plain", "KO");
+        if (otaUploadState == UploadState::Receiving) {
+          otaUploadState = UploadState::Ready;
         }
-#if defined(ARDUINO_ARCH_ESP32)
-        server.client().clear();
-        esp_task_wdt_reset();
-#endif
-        if (ok) {
-          if (mqttIP.length() > 0) {
-            BootstrapManager::publish(
-              netManager.updateResultStateTopic.c_str(),
-              deviceName.c_str(),
-              false
-            );
-          } else {
-#if defined(ESP8266)
-            if (netManager.remoteIpForUdp.isSet()) {
-#elif defined(ARDUINO_ARCH_ESP32)
-            if (!netManager.remoteIpForUdp.toString().equals(F("0.0.0.0"))) {
-#endif
-              netManager.broadcastUDP.sendText(netManager.remoteIpForUdp, UDP_BROADCAST_PORT, deviceName.c_str());
-            }
-          }
-        }
-        delay(DELAY_200);
-        Helpers::safeRestart();
+      } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        cancelOtaUpload();
+        otaUploadState = UploadState::Idle;
       }
     }
   );
-  server.begin();
-  Serial.println(F("Web server started"));
   firmwareUpgrade = true;
   return true;
 }

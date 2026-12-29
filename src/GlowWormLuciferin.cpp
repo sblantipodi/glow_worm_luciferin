@@ -22,6 +22,14 @@
 #include "GlowWormLuciferin.h"
 #include "UsbFrameReceiver.h"
 #include "MatterManager.h"
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+#include "OtaPublicKey.h"
+#if defined(ESP8266)
+#include <BearSSLHelpers.h>
+#else
+#include <Update.h>
+#endif
+#endif
 #if defined(ARDUINO_ARCH_ESP32)
 #include <esp_system.h>
 #endif
@@ -43,12 +51,84 @@ static void loadStripPinsAndMode() {
   if (!mode.isEmpty() && mode != ERROR && mode.toInt() != 0) colorMode = mode.toInt();
 }
 
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+namespace {
+constexpr uint32_t OTA_RSA_SIGNATURE_SIZE = 2048 / 8;
+
+// Keep the parsed key and the native verifier's working storage off the heap until OTA verification.
+class OtaVerifier final : public UpdaterVerifyClass {
+public:
+#if defined(ESP8266)
+  /** @return Length of an RSA-2048 signature in the ESP8266 trailer. */
+  uint32_t length() override {
+    return OTA_RSA_SIGNATURE_SIZE;
+  }
+
+  /**
+   * Verifies the staged image with the native BearSSL verifier.
+   * @param hash SHA-256 digest calculated by the updater
+   * @param signature RSA signature read from the staging area
+   * @param signatureLen size of the signature in bytes
+   * @return true if the signature matches the installed public key and digest
+   */
+  bool verify(UpdaterHashClass *hash, const void *signature, uint32_t signatureLen) override {
+    BearSSL::PublicKey key(otaPublicKey, sizeof(otaPublicKey));
+    if (!key.isRSA()) return false;
+    BearSSL::SigningVerifier verifier(&key);
+    return verifier.verify(hash, signature, signatureLen);
+  }
+#else
+  /** @return The SHA-256 algorithm identifier used by the Arduino updater. */
+  int getHashType() const override {
+    return HASH_SHA256;
+  }
+
+  /**
+   * Checks the native trailer padding and verifies the staged image with Mbed TLS.
+   * @param hash SHA-256 digest calculated by the updater
+   * @param signature padded RSA-PSS signature read from the OTA partition
+   * @param signatureLen size of the padded signature in bytes
+   * @return true if the trailer is valid and the signature matches the installed key and digest
+   */
+  bool verify(SHA2Builder *hash, const void *signature, size_t signatureLen) override {
+    const auto *bytes = static_cast<const uint8_t *>(signature);
+    for (size_t i = OTA_RSA_SIGNATURE_SIZE; i < signatureLen; i++) {
+      if (bytes[i] != 0) return false;
+    }
+    UpdaterRSAVerifier verifier(otaPublicKey, sizeof(otaPublicKey), getHashType());
+    return verifier.verify(hash, signature, signatureLen);
+  }
+#endif
+};
+
+/**
+ * Installs the build's trust key on the shared updater before Wi-Fi, Ethernet,
+ * or HTTP can receive firmware. The verifier lives for the lifetime of Update.
+ */
+void installOtaVerifier() {
+  static OtaVerifier verifier;
+#if defined(ESP8266)
+  static BearSSL::HashSHA256 hash;
+  Update.installSignature(&hash, &verifier);
+#else
+  if (!Update.installSignature(&verifier)) {
+    Serial.println(F("OTA signature verifier installation failed"));
+  }
+#endif
+}
+} // namespace
+#endif
+
 /**
  * Loads the stored pin assignments before selecting the strip outputs,
- * starts the configured transports and restores the lighting state.
+ * installs OTA verification on Full builds, starts the configured transports,
+ * and restores the lighting state.
  * Logs an error if the ESP32 LDR task cannot be created.
  */
 void setup() {
+#ifdef TARGET_GLOWWORMLUCIFERINFULL
+  installOtaVerifier();
+#endif
   String ledBiFromStorage = bootstrapManager.readValueFromFile(ledManager.PIN_FILENAME, ledManager.LED_BUILTIN_PARAM);
   if (!ledBiFromStorage.isEmpty() && ledBiFromStorage != ERROR) {
     ledBuiltin = ledBiFromStorage.toInt();

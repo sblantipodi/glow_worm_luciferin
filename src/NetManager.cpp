@@ -29,7 +29,6 @@
 #endif
 
 [[maybe_unused]] boolean NetManager::firmwareUpgrade = false;
-size_t NetManager::updateSize = 0;
 
 #ifdef TARGET_GLOWWORMLUCIFERINFULL
 

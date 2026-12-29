@@ -100,7 +100,6 @@ public:
     IPAddress remoteIpForUdpBroadcast;
 
     [[maybe_unused]] static boolean firmwareUpgrade;
-    static size_t updateSize;
 
     /** Processes a bounded UDP batch, checks frame age before display, then handles discovery. */
     void getUDPStream();

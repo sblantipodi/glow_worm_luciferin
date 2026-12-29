@@ -3,7 +3,7 @@
     var pageScripts = {
         '/': 'webInterface_1.6.4.slim.min.js',
         '/setsettings': 'webInterfaceSettings_1.6.7.slim.min.js',
-        '/setldr': 'webInterfaceLdr_1.4.2.slim.min.js'
+        '/setldr': 'webInterfaceLdr_1.4.3.slim.min.js'
     };
     var path = window.location.pathname.replace(/\/+$/, '') || '/';
     var pageScript = pageScripts[path];

@@ -2,6 +2,9 @@
 .idea
 .pio/build
 .pio
+/scripts/__pycache__/
+/luciferin-release.pem
+/luciferin-releases.pem
 secrets.ini
 .version_no_increment
 .version_no_increment_update_date

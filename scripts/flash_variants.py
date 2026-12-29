@@ -27,7 +27,8 @@ def build_variants(destination):
         subprocess.run(["platformio", "run", "-e", target], check=True)
         build_dir = Path(".pio/build") / target
         for file_name in ("firmware.bin", "firmware-factory.bin"):
-            shutil.copyfile(build_dir / file_name, destination / matter_artifact_name(chip, file_name))
+            build_name = "firmware-ota.bin" if file_name == "firmware.bin" else file_name
+            shutil.copyfile(build_dir / build_name, destination / matter_artifact_name(chip, file_name))
 
 
 def write_manifests(directory):

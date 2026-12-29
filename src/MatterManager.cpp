@@ -32,6 +32,7 @@
 #include <mdns.h>
 #include <platform/PlatformManager.h>
 #include <qrcode.h>
+#include <sdkconfig.h>
 #include <setup_payload/OnboardingCodesUtil.h>
 #include <setup_payload/QRCodeSetupPayloadGenerator.h>
 #include <setup_payload/SetupPayload.h>
@@ -39,6 +40,11 @@
 #include "Globals.h"
 #include "NetManager.h"
 #include "MatterManager.h"
+
+// The Matter requestor writes through ESP-IDF rather than the signed Arduino updater.
+#if defined(CONFIG_ENABLE_OTA_REQUESTOR) && CONFIG_ENABLE_OTA_REQUESTOR
+#error "Luciferin Matter builds require the SDK OTA requestor to be disabled"
+#endif
 
 namespace {
 

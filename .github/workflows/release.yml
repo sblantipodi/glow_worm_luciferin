@@ -10,7 +10,25 @@ jobs:
 
 
 
+  validate_ota_release_key:
+    runs-on: ubuntu-26.04
+    environment: ota-release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python -m pip install cryptography
+      - name: Verify the OTA release key
+        env:
+          GLOW_WORM_OTA_RELEASE: '1'
+          GLOW_WORM_OTA_SIGNING_KEY: ${{ secrets.GLOW_WORM_OTA_SIGNING_KEY }}
+        run: python scripts/ota_signing.py
+
+
+
   create_draft_release:
+    needs: validate_ota_release_key
     env:
       commitmsg: ${{ github.event.head_commit.message }}
     runs-on: ubuntu-26.04
@@ -38,13 +56,12 @@ jobs:
 
 
   build_esp8266_firmware_full:
+    environment: ota-release
     runs-on: ubuntu-26.04
     needs: [ create_draft_release ]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          ref: master
       - name: Set env
         run: echo "RELEASE_VERSION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
       - name: Release version
@@ -63,7 +80,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install platformio
-          python -m pip install intelhex
+          python -m pip install intelhex cryptography
           python --version
       - name: Install submodules
         run: |
@@ -74,13 +91,17 @@ jobs:
           touch .version_no_increment_update_date;
           echo ${{steps.get-id.outputs.id}} > version
       - name: Run PlatformIO
+        env:
+          GLOW_WORM_OTA_RELEASE: '1'
+          GLOW_WORM_OTA_SIGNING_KEY: ${{ secrets.GLOW_WORM_OTA_SIGNING_KEY }}
         run: platformio run -e glowwormluciferinfull_esp8266
       - name: Save artifact (glowwormluciferinfull_esp8266)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp .pio/build/glowwormluciferinfull_esp8266/firmware.bin ./GlowWormLuciferinFULL_ESP8266_firmware.bin
-          gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP8266_firmware.bin
+          cp .pio/build/glowwormluciferinfull_esp8266/firmware-ota.bin.gz ./GlowWormLuciferinFULL_ESP8266_firmware.bin.gz
+          gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP8266_firmware.bin GlowWormLuciferinFULL_ESP8266_firmware.bin.gz
 
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
@@ -99,6 +120,12 @@ jobs:
         with:
           name: Version.h
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/include/Version.h
+      - name: Upload signed ESP8266 OTA image
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: GlowWormLuciferinFULL_ESP8266_firmware.bin.gz
+          path: .pio/build/glowwormluciferinfull_esp8266/firmware-ota.bin.gz
+          if-no-files-found: error
 
 
 
@@ -108,8 +135,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          ref: master
       - name: Set env
         run: echo "RELEASE_VERSION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
       - name: Release version
@@ -128,7 +153,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install platformio
-          python -m pip install intelhex
+          python -m pip install intelhex cryptography
           python --version
       - name: Install submodules
         run: |
@@ -156,13 +181,12 @@ jobs:
 
 
   build_esp32_firmware_full:
+    environment: ota-release
     runs-on: ubuntu-26.04
     needs: [ create_draft_release ]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          ref: master
       - name: Set env
         run: echo "RELEASE_VERSION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
       - name: Release version
@@ -181,7 +205,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install platformio
-          python -m pip install intelhex
+          python -m pip install intelhex cryptography
           python --version
       - name: Install submodules
         run: |
@@ -192,6 +216,9 @@ jobs:
           touch .version_no_increment_update_date;
           echo ${{steps.get-id.outputs.id}} > version
       - name: Run PlatformIO
+        env:
+          GLOW_WORM_OTA_RELEASE: '1'
+          GLOW_WORM_OTA_SIGNING_KEY: ${{ secrets.GLOW_WORM_OTA_SIGNING_KEY }}
         run: |
           platformio run -e glowwormluciferinfull_esp32
           platformio run -e glowwormluciferinfull_esp32c3
@@ -218,13 +245,14 @@ jobs:
           gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32_S2_firmware-factory.bin
           gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32_S3_firmware-factory.bin
           gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32_S31_firmware-factory.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32/firmware.bin ./GlowWormLuciferinFULL_ESP32_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32c3/firmware.bin ./GlowWormLuciferinFULL_ESP32_C3_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32c6/firmware.bin ./GlowWormLuciferinFULL_ESP32_C6_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32c5/firmware.bin ./GlowWormLuciferinFULL_ESP32_C5_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32s2/firmware.bin ./GlowWormLuciferinFULL_ESP32_S2_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32s3/firmware.bin ./GlowWormLuciferinFULL_ESP32_S3_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32s31/firmware.bin ./GlowWormLuciferinFULL_ESP32_S31_firmware.bin
+          cp -i .pio/build/glowwormluciferinfull_esp32/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_firmware.bin
+          cp -i .pio/build/glowwormluciferinfull_esp32c3/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_C3_firmware.bin
+          cp -i .pio/build/glowwormluciferinfull_esp32c6/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_C6_firmware.bin
+          cp -i .pio/build/glowwormluciferinfull_esp32c5/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_C5_firmware.bin
+          cp -i .pio/build/glowwormluciferinfull_esp32s2/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_S2_firmware.bin
+          cp -i .pio/build/glowwormluciferinfull_esp32s3/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_S3_firmware.bin
+          cp -i .pio/build/glowwormluciferinfull_esp32s31/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_S31_firmware.bin
+          gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32*_firmware.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -264,41 +292,42 @@ jobs:
         uses: actions/upload-artifact@v7.0.1
         with:
           name: GlowWormLuciferinFULL_ESP32_firmware.bin
-          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32/firmware.bin
+          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32/firmware-ota.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_C3_firmware.bin
-          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c3/firmware.bin
+          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c3/firmware-ota.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_C6_firmware.bin
-          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c6/firmware.bin
+          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c6/firmware-ota.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_C5_firmware.bin
-          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c5/firmware.bin
+          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c5/firmware-ota.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_S2_firmware.bin
-          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s2/firmware.bin
+          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s2/firmware-ota.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_S3_firmware.bin
-          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s3/firmware.bin
+          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s3/firmware-ota.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.1
         with:
           name: GlowWormLuciferinFULL_ESP32_S31_firmware.bin
-          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s31/firmware.bin
+          path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s31/firmware-ota.bin
 
 
 
   build_esp32_firmware_full_8mb:
+    environment: ota-release
     runs-on: ubuntu-26.04
     needs: [ create_draft_release ]
     permissions:
@@ -306,19 +335,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: master
           submodules: true
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: Install dependencies
-        run: python -m pip install platformio intelhex
+        run: python -m pip install platformio intelhex cryptography
       - name: Set up firmware build
         run: |
           cp secrets.ini.template secrets.ini
           touch .version_no_increment_update_date
           printf '%s\n' "$GITHUB_REF_NAME" | cut -dv -f2 > version
       - name: Build Full 8 MB Matter variants
+        env:
+          GLOW_WORM_OTA_RELEASE: '1'
+          GLOW_WORM_OTA_SIGNING_KEY: ${{ secrets.GLOW_WORM_OTA_SIGNING_KEY }}
         run: python scripts/flash_variants.py build full-flash-variants
       - uses: actions/upload-artifact@v7
         with:
@@ -336,8 +367,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          ref: master
       - name: Set env
         run: echo "RELEASE_VERSION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
       - name: Release version
@@ -356,7 +385,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install platformio
-          python -m pip install intelhex
+          python -m pip install intelhex cryptography
           python --version
       - name: Install submodules
         run: |
@@ -539,6 +568,7 @@ jobs:
           cp -rf ci_artifacts/version/version ./currentbranch/version
           
           cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP8266_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP8266_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP8266_firmware.bin.gz/firmware-ota.bin.gz ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP8266_firmware.bin.gz
           cp -rf ci_artifacts/GlowWormLuciferinLIGHT_ESP8266_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinLIGHT_ESP8266_firmware.bin
           
           cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_firmware-factory.bin/firmware-factory.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_firmware-factory.bin
@@ -548,13 +578,13 @@ jobs:
           cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S2_firmware-factory.bin/firmware-factory.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S2_firmware-factory.bin
           cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S3_firmware-factory.bin/firmware-factory.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S3_firmware-factory.bin
           cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S31_firmware-factory.bin/firmware-factory.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S31_firmware-factory.bin
-          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_firmware.bin
-          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_C3_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_C3_firmware.bin
-          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_C6_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_C6_firmware.bin
-          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_C5_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_C5_firmware.bin
-          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S2_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S2_firmware.bin
-          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S3_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S3_firmware.bin
-          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S31_firmware.bin/firmware.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S31_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_firmware.bin/firmware-ota.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_C3_firmware.bin/firmware-ota.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_C3_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_C6_firmware.bin/firmware-ota.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_C6_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_C5_firmware.bin/firmware-ota.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_C5_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S2_firmware.bin/firmware-ota.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S2_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S3_firmware.bin/firmware-ota.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S3_firmware.bin
+          cp -rf ci_artifacts/GlowWormLuciferinFULL_ESP32_S31_firmware.bin/firmware-ota.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinFULL_ESP32_S31_firmware.bin
           
           cp -rf ci_artifacts/GlowWormLuciferinLIGHT_ESP32_firmware-factory.bin/firmware-factory.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinLIGHT_ESP32_firmware-factory.bin
           cp -rf ci_artifacts/GlowWormLuciferinLIGHT_ESP32_C3_firmware-factory.bin/firmware-factory.bin ./currentbranch/docs/static/firmware_build/GlowWormLuciferinLIGHT_ESP32_C3_firmware-factory.bin
