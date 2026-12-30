@@ -29,7 +29,7 @@ namespace I2sParallelLedDriver {
   /**
    * Reserves I2S0, its interrupt and the segment GPIOs. Allocates the initially
    * black strip and two DMA chains sharing a low reset tail.
-   * @param segments contiguous layout with two to four outputs
+   * @param segments contiguous layout with two to eight outputs
    * @param rgbw true for SK6812 RGBW, false for WS2812B RGB
    * @return ESP_OK on success or an ESP-IDF error for invalid pins, busy resources
    *         or allocation failure. Call end() before changing the layout.

@@ -34,8 +34,9 @@
 
 namespace ParlioLedDriver {
 namespace {
-constexpr size_t narrowBus = 2;
-constexpr size_t wideBus = 4;
+constexpr size_t twoLineBus = 2;
+constexpr size_t fourLineBus = 4;
+constexpr size_t eightLineBus = 8;
 size_t dataLines = 0;
 constexpr uint32_t ledBitRate = 800000;
 constexpr uint32_t samplesPerBit = 4;
@@ -45,7 +46,8 @@ constexpr uint32_t rgbwResetUs = 80;
 constexpr uint32_t microsPerSecond = 1000000;
 constexpr size_t rgbChannels = 3;
 constexpr size_t rgbwChannels = 4;
-static_assert(CHAR_BIT == samplesPerBit * narrowBus, "One byte per bit on the two-line bus");
+static_assert(CHAR_BIT == samplesPerBit * twoLineBus, "One byte per bit on the two-line bus");
+static_assert(LedSegments::capacity <= eightLineBus && eightLineBus <= SOC_PARLIO_TX_UNIT_MAX_DATA_WIDTH);
 constexpr size_t dmaAlignment = 32;
 // C6 has a 16-bit byte counter. C5 and S31 have a 19-bit bit counter.
 constexpr size_t wordBytes = sizeof(uint32_t);
@@ -58,7 +60,8 @@ constexpr uint32_t zeroSymbol = 1;
 /**
  * Builds the waveform for one lane, with the most significant LED bit first.
  * @tparam width parallel data lines per sample
- * @return one DMA word per group of four (narrow) or two (wide) LED bits
+ * @return lookup table with one DMA word per group of four, two or one LED bits
+ *         on buses with two, four or eight data lines, respectively
  */
 template<size_t width>
 constexpr auto makeWaveforms() {
@@ -94,7 +97,7 @@ std::atomic<bool> transmitting{false};
 /**
  * Interleaves all active ranges into the free DMA frame. Exhausted and
  * unconnected lanes stay low. The zero-filled reset tail is never overwritten.
- * @tparam width two or four lines, including a spare line for three segments
+ * @tparam width two, four or eight lines, including any unused lines
  */
 template<size_t width>
 void encodeFrame() {
@@ -138,7 +141,9 @@ esp_err_t begin(const LedSegments &segments, bool rgbw) {
   if (!segments.valid(ledCount)) return ESP_ERR_INVALID_ARG;
   if (perimanGetPinBusType(segments.outputs[0].gpio) != ESP32_BUS_TYPE_INIT) return ESP_ERR_INVALID_STATE;
   channels = rgbw ? rgbwChannels : rgbChannels;
-  dataLines = segments.count == narrowBus ? narrowBus : wideBus;
+  dataLines = twoLineBus;
+  if (segments.count > fourLineBus) dataLines = eightLineBus;
+  else if (segments.count > twoLineBus) dataLines = fourLineBus;
   colorBytes = ledCount * channels;
   longest = 0;
   for (size_t i = 0; i < dataLines; ++i) {
@@ -148,7 +153,7 @@ esp_err_t begin(const LedSegments &segments, bool rgbw) {
   }
   const uint32_t resetUs = rgbw ? rgbwResetUs : rgbResetUs;
   const size_t resetBits = resetUs * ledBitRate / microsPerSecond;
-  const size_t frameBytes = (longest * CHAR_BIT + resetBits) * dataLines / narrowBus;
+  const size_t frameBytes = (longest * CHAR_BIT + resetBits) * dataLines / twoLineBus;
   if (frameBytes > maxFrameBytes) return ESP_ERR_INVALID_SIZE;
   transferBytes = (frameBytes + wordBytes - 1) / wordBytes * wordBytes;
   constexpr uint32_t caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -207,8 +212,9 @@ uint32_t transferTimeUs() {
 
 esp_err_t show() {
   if (state != TxState::Enabled) return ESP_ERR_INVALID_STATE;
-  if (dataLines == narrowBus) encodeFrame<narrowBus>();
-  else encodeFrame<wideBus>();
+  if (dataLines == twoLineBus) encodeFrame<twoLineBus>();
+  else if (dataLines == fourLineBus) encodeFrame<fourLineBus>();
+  else encodeFrame<eightLineBus>();
   // The ISR signals EOF before ESP-IDF recycles the transaction descriptor.
   const esp_err_t previous = parlio_tx_unit_wait_all_done(unit, drainTimeoutMs);
   if (previous != ESP_OK) return previous;

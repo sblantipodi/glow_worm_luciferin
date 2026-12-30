@@ -84,7 +84,7 @@ bool NetManager::wifiDisabled() {
 
 /**
  * Registers the setup form, settings readback and save/reboot handlers.
- * Reports segment layouts and GPIO choices for controllers with parallel output.
+ * Reports segment capacity, layouts and GPIO choices for controllers with parallel output.
  * @param isSettingRoot serve the offline provisioning page at the root URL
  */
 void NetManager::manageAPSetting(bool isSettingRoot) {
@@ -169,6 +169,8 @@ void NetManager::manageAPSetting(bool isSettingRoot) {
 #ifdef LUCIFERIN_PARALLEL_LED_SUPPORTED
     JsonDocument layout;
     LedSegments::configured.write(layout);
+    prefsData += F(",\"maxSegments\":");
+    prefsData += LedSegments::capacity;
     prefsData += F(",\"segments\":");
     String rows;
     serializeJson(layout[LedSegments::settingsKey], rows);

@@ -29,7 +29,7 @@ namespace LcdParallelLedDriver {
   /**
    * Reserves LCD_CAM, its interrupt, a GDMA TX channel and the active data GPIOs.
    * Allocates an initially black logical strip and two DMA frames with a shared reset tail.
-   * @param segments two to four contiguous outputs with a released primary GPIO
+   * @param segments two to eight contiguous outputs with a released primary GPIO
    * @param rgbw true for SK6812 RGBW, false for WS2812B RGB
    * @return ESP_OK on success or an ESP-IDF error for an invalid layout,
    *         unavailable resources or failed setup. Call end() before reconfiguration.

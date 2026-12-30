@@ -73,7 +73,7 @@ constexpr size_t encodedByteSize = bitsPerByte * samplesPerBit * sizeof(uint16_t
 constexpr size_t bytesPerBlock = LLDESC_MAX_NUM_PER_DESC / encodedByteSize;
 constexpr uint32_t txInterrupts = I2S_OUT_TOTAL_EOF_INT_ENA | I2S_OUT_DSCR_ERR_INT_ENA;
 static_assert(sampleRateHz == ledBitRate * samplesPerBit);
-static_assert(laneBits * bitsPerByte == 32, "Eight four-lane samples fit one lookup word");
+static_assert(laneBits * bitsPerByte == 64, "Eight eight-lane samples fit one lookup word");
 static_assert(sampleBits * samplesPerBit * 2 == 96, "Three FIFO words per pair of LED bits");
 
 struct Lane {
@@ -137,15 +137,15 @@ void freeFrame(DmaBlock *&blocks) {
 }
 
 /**
- * Expands the most significant bit first into eight nibbles. Shifting the
- * result by the output index lets four LED bytes share a single word.
+ * Expands the most significant bit first into the low bit of each lookup byte.
+ * Shifting the result by the output index lets eight LED bytes share one word.
  * @return Lookup table of one lane's data bits in transmission order
  */
 constexpr auto makeLaneBits() {
-  std::array<uint32_t, 1u << bitsPerByte> table{};
+  std::array<uint64_t, 1u << bitsPerByte> table{};
   for (unsigned value = 0; value < table.size(); ++value) {
     for (unsigned bit = 0; bit < bitsPerByte; ++bit) {
-      const uint32_t data = (value >> (bitsPerByte - 1 - bit)) & 1u;
+      const uint64_t data = (value >> (bitsPerByte - 1 - bit)) & 1u;
       table[value] |= data << (bit * laneBits);
     }
   }
@@ -157,6 +157,7 @@ constexpr auto makeLaneBits() {
  * the high half of each word first. Each bit uses three ticks (100 or 110),
  * giving high pulses of about 417 ns and 833 ns at 800 kbit/s. Short lanes
  * and the separate reset tail stay low. Only the free frame is written.
+ * Each sample holds up to eight parallel outputs.
  */
 void encodeFrame() {
   static constexpr auto spread = makeLaneBits();
@@ -169,7 +170,7 @@ void encodeFrame() {
       nextBlock += bytesPerBlock;
     }
     uint32_t active = 0;
-    uint32_t data = 0;
+    uint64_t data = 0;
     for (size_t lane = 0; lane < laneCount; ++lane) {
       if (byte >= lanes[lane].length) continue;
       active |= 1u << lane;
@@ -177,9 +178,9 @@ void encodeFrame() {
     }
     // Two bits form six consecutive samples: high, A, low, high, B, low.
     for (unsigned bit = 0; bit < bitsPerByte; bit += 2) {
-      *out++ = (active << sampleBits) | (data & laneMask);
+      *out++ = (active << sampleBits) | static_cast<uint32_t>(data & laneMask);
       *out++ = active;
-      *out++ = ((data >> laneBits) & laneMask) << sampleBits;
+      *out++ = static_cast<uint32_t>((data >> laneBits) & laneMask) << sampleBits;
       data >>= 2 * laneBits;
     }
   }

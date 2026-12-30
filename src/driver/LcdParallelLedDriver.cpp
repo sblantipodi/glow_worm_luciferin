@@ -71,7 +71,8 @@ constexpr size_t encodedByteSize = bitsPerByte * samplesPerBit;
 constexpr size_t bytesPerBlock = DMA_DESCRIPTOR_BUFFER_MAX_SIZE_16B_ALIGNED / encodedByteSize;
 static_assert(dmaBurstBytes == 16 || dmaBurstBytes == 32 || dmaBurstBytes == 64);
 static_assert(encodedByteSize % dmaBurstBytes == 0);
-static_assert(laneBits * bitsPerByte == 32, "Eight four-lane samples fit one lookup word");
+static_assert(laneBits == busWidth, "One LCD data line per output");
+static_assert(laneBits * bitsPerByte == 64, "Eight eight-lane samples fit one lookup word");
 static_assert(samplesPerBit * busWidth == 32, "One LCD word per LED bit");
 static_assert(sourceHz % (groupDivider * sampleRateHz) == 0);
 
@@ -155,14 +156,14 @@ void freeFrame(dma_descriptor_t *&frame) {
 }
 
 /**
- * Expands the most significant bit first into the low bit of each nibble.
- * @return Lookup table for combining four parallel LED bytes into one word
+ * Expands the most significant bit first into the low bit of each lookup byte.
+ * @return Lookup table for combining eight parallel LED bytes into one word
  */
 constexpr auto makeLaneBits() {
-  std::array<uint32_t, 1u << bitsPerByte> table{};
+  std::array<uint64_t, 1u << bitsPerByte> table{};
   for (unsigned value = 0; value < table.size(); ++value) {
     for (unsigned bit = 0; bit < bitsPerByte; ++bit) {
-      const uint32_t data = (value >> (bitsPerByte - 1 - bit)) & 1u;
+      const uint64_t data = (value >> (bitsPerByte - 1 - bit)) & 1u;
       table[value] |= data << (bit * laneBits);
     }
   }
@@ -170,7 +171,7 @@ constexpr auto makeLaneBits() {
 }
 
 /**
- * Encodes only the free chain. LCD_CAM emits the low byte first, giving
+ * Encodes up to eight outputs in the free chain. LCD_CAM emits the low byte first, giving
  * 1000 for zero and 1100 for one at 3.2 MHz (312.5 and 625 ns high).
  * Inactive lanes stay low once their own final byte has been sent.
  */
@@ -181,14 +182,14 @@ void encodeFrame() {
     const size_t stop = std::min(longestBytes, (block + 1) * bytesPerBlock);
     for (size_t byte = block * bytesPerBlock; byte < stop; ++byte) {
       uint32_t active = 0;
-      uint32_t data = 0;
+      uint64_t data = 0;
       for (size_t lane = 0; lane < laneCount; ++lane) {
         if (byte >= lanes[lane].length) continue;
         active |= 1u << lane;
         data |= spread[colors[lanes[lane].offset + byte]] << lane;
       }
       for (unsigned bit = 0; bit < bitsPerByte; ++bit) {
-        *out++ = active | ((data & laneMask) << busWidth);
+        *out++ = active | (static_cast<uint32_t>(data & laneMask) << busWidth);
         data >>= laneBits;
       }
     }

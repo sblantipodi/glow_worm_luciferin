@@ -25,12 +25,12 @@
 #include <esp_err.h>
 #include <stddef.h>
 
-/** Glow Worm's two to four parallel LED outputs, owned by the firmware loop. */
+/** Glow Worm's two to eight parallel LED outputs, owned by the firmware loop. */
 namespace ParlioLedDriver {
   /**
    * Allocates the logical strip and two DMA frames, then enables the configured GPIOs.
    * Call end() before changing the layout.
-   * @param segments validated physical outputs with the primary GPIO released
+   * @param segments two to eight validated physical outputs with the primary GPIO released
    * @param rgbw true for SK6812 RGBW, false for WS2812x RGB
    * @return ESP_OK on success, ESP_ERR_INVALID_STATE if active or the primary pin is busy,
    *         or an ESP-IDF error for invalid layouts, size or hardware setup failure

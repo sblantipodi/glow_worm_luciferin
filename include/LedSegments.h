@@ -54,7 +54,7 @@ namespace LedPins {
 
 /** Contiguous logical LED ranges, with one physical GPIO per active segment. */
 struct LedSegments {
-  static constexpr uint8_t capacity = 4;
+  static constexpr uint8_t capacity = 8;
   static constexpr const char *settingsKey = "segments";
 
   struct Segment {
