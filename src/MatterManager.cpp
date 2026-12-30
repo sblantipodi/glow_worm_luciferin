@@ -51,6 +51,7 @@ namespace {
 MatterEnhancedColorLight light;
 constexpr const char *pairingPreferences = "gw-matter";
 constexpr const char *passcodeKey = "passcode";
+constexpr unsigned long matterStartRetryMs = 5000;
 
 enum class PairingReset { idle, scheduled, restarting };
 PairingReset pairingReset = PairingReset::idle;
@@ -272,16 +273,11 @@ void requestPairingReset() {
   server.send(202, F("application/json"), F("{\"status\":\"resetting\"}"));
 }
 
-bool startMatter(matterNetwork_t network) {
-  // Commission over the connected IP network to keep BLE off during streaming.
-  if (!Matter.selectNetwork(network, true) || !configurePairing()) {
-    return false;
-  }
-  Matter.setVendorName(AUTHOR);
-  Matter.setProductName("Glow Worm Luciferin");
-  Matter.setDeviceName("Glow Worm Luciferin");
-  Matter.setSoftwareVersionString(VERSION);
-
+/**
+ * Creates the light endpoint with the current LED state and registers its command callbacks.
+ * @return True if the endpoint was created, or false if endpoint initialization failed.
+ */
+bool createMatterLight() {
   reported = readLight();
   if (!light.begin(reported.on, matterColor(reported), matterLevel(reported.level),
                    DAYLIGHT_WHITE_COLOR_TEMPERATURE.ctMireds)) {
@@ -316,16 +312,85 @@ bool startMatter(matterNetwork_t network) {
     }
     return true;
   });
-  if (network == MATTER_NETWORK_ETHERNET) {
+  return true;
+}
+
+/**
+ * Starts Matter on the selected network, resuming after any completed setup steps.
+ * @param network IP transport selected for this boot.
+ * @return True if the stack started, or false if a startup step failed.
+ */
+bool startMatter(matterNetwork_t network) {
+  static bool configured = false;
+  if (!configured) {
+    // Select the IP transport before creating the node and keep BLE off during streaming.
+    if (!Matter.selectNetwork(network, true) || !configurePairing()) {
+      return false;
+    }
+    Matter.setVendorName(AUTHOR);
+    Matter.setProductName("Glow Worm Luciferin");
+    Matter.setDeviceName("Glow Worm Luciferin");
+    Matter.setSoftwareVersionString(VERSION);
+    configured = true;
+  }
+  if (light.getEndPointId() == 0 && !createMatterLight()) {
+    return false;
+  }
+
+  static bool ethernetPrepared = false;
+  if (network == MATTER_NETWORK_ETHERNET && !ethernetPrepared) {
     // CHIP can initialize the Wi-Fi driver before applying the Ethernet selection.
     // Clear the driver's cached AP without joining it. Glow Worm retains its saved credentials.
     WiFi.persistent(true);
     const bool cleared = WiFi.STA.begin(false) && WiFi.disconnect(true, true);
     WiFi.mode(WIFI_OFF);
     if (!cleared) return false;
+    ethernetPrepared = true;
   }
   Matter.begin();
   return Matter.isStackStarted();
+}
+
+/**
+ * Starts or retries Matter once the configured interface has link-local IPv6.
+ * The loop remains available between retries of IPv6 setup or Matter startup.
+ * @return True when the Matter stack is running, or false while waiting to start.
+ */
+bool ensureMatterStarted() {
+  if (Matter.isStackStarted()) {
+    return true;
+  }
+  const bool ethernet = NetManager::wifiDisabled();
+  if (ethernet ? !ETH.connected() : WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+
+  const unsigned long now = millis();
+  NetworkInterface &interface = ethernet ? static_cast<NetworkInterface &>(ETH) : WiFi.STA;
+  static bool ipv6Requested = false;
+  static unsigned long ipv6RequestedAt = 0;
+  if (!ipv6Requested || (!interface.hasLinkLocalIPv6() && now - ipv6RequestedAt >= matterStartRetryMs)) {
+    interface.enableIPv6();
+    ipv6Requested = true;
+    ipv6RequestedAt = now;
+  }
+  if (!interface.hasLinkLocalIPv6()) {
+    return false;
+  }
+
+  static bool startupFailed = false;
+  static unsigned long startupFailedAt = 0;
+  if (startupFailed && now - startupFailedAt < matterStartRetryMs) {
+    return false;
+  }
+  if (startMatter(ethernet ? MATTER_NETWORK_ETHERNET : MATTER_NETWORK_WIFI)) {
+    return true;
+  }
+  startupFailed = true;
+  startupFailedAt = millis();
+  Serial.println(ethernet ? F("Matter over Ethernet could not start. Retrying.")
+                          : F("Matter over Wi-Fi could not start. Retrying."));
+  return false;
 }
 
 void publishLight(const LightState &state) {
@@ -382,6 +447,9 @@ void MatterManager::registerHttpHandlers() {
   server.on(F("/matter/reset"), HTTP_POST, requestPairingReset);
 }
 
+/**
+ * Services a pending reset, starts or retries the Matter stack, and synchronizes the light once running.
+ */
 void MatterManager::loop() {
   if (pairingReset != PairingReset::idle) {
     if (pairingReset == PairingReset::scheduled && millis() - resetRequestedAt >= DELAY_200) {
@@ -391,28 +459,7 @@ void MatterManager::loop() {
     }
     return;
   }
-  static bool ipv6Requested = false;
-  static bool startAttempted = false;
-  static bool started = false;
-  if (!startAttempted) {
-    const bool ethernet = NetManager::wifiDisabled();
-    if (ethernet ? !ETH.connected() : WiFi.status() != WL_CONNECTED) {
-      return;
-    }
-    NetworkInterface &interface = ethernet ? static_cast<NetworkInterface &>(ETH) : WiFi.STA;
-    if (!ipv6Requested) {
-      ipv6Requested = interface.enableIPv6();
-    }
-    if (!interface.hasLinkLocalIPv6()) {
-      return;
-    }
-    startAttempted = true;
-    started = startMatter(ethernet ? MATTER_NETWORK_ETHERNET : MATTER_NETWORK_WIFI);
-    if (!started) {
-      Serial.println(ethernet ? F("Matter over Ethernet could not start") : F("Matter over Wi-Fi could not start"));
-    }
-  }
-  if (!started) {
+  if (!ensureMatterStarted()) {
     return;
   }
 
