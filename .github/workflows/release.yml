@@ -100,8 +100,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp .pio/build/glowwormluciferinfull_esp8266/firmware.bin ./GlowWormLuciferinFULL_ESP8266_firmware.bin
-          cp .pio/build/glowwormluciferinfull_esp8266/firmware-ota.bin.gz ./GlowWormLuciferinFULL_ESP8266_firmware.bin.gz
-          gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP8266_firmware.bin GlowWormLuciferinFULL_ESP8266_firmware.bin.gz
+          gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP8266_firmware.bin
 
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
@@ -245,14 +244,6 @@ jobs:
           gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32_S2_firmware-factory.bin
           gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32_S3_firmware-factory.bin
           gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32_S31_firmware-factory.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32c3/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_C3_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32c6/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_C6_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32c5/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_C5_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32s2/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_S2_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32s3/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_S3_firmware.bin
-          cp -i .pio/build/glowwormluciferinfull_esp32s31/firmware-ota.bin ./GlowWormLuciferinFULL_ESP32_S31_firmware.bin
-          gh release upload "${{ env.RELEASE_VERSION }}" GlowWormLuciferinFULL_ESP32*_firmware.bin
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -293,36 +284,43 @@ jobs:
         with:
           name: GlowWormLuciferinFULL_ESP32_firmware.bin
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32/firmware-ota.bin
+          if-no-files-found: error
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_C3_firmware.bin
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c3/firmware-ota.bin
+          if-no-files-found: error
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_C6_firmware.bin
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c6/firmware-ota.bin
+          if-no-files-found: error
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_C5_firmware.bin
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32c5/firmware-ota.bin
+          if-no-files-found: error
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_S2_firmware.bin
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s2/firmware-ota.bin
+          if-no-files-found: error
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.2
         with:
           name: GlowWormLuciferinFULL_ESP32_S3_firmware.bin
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s3/firmware-ota.bin
+          if-no-files-found: error
       - name: Creating artifact from BIN file
         uses: actions/upload-artifact@v7.0.1
         with:
           name: GlowWormLuciferinFULL_ESP32_S31_firmware.bin
           path: /home/runner/work/glow_worm_luciferin/glow_worm_luciferin/.pio/build/glowwormluciferinfull_esp32s31/firmware-ota.bin
+          if-no-files-found: error
 
 
 
@@ -356,10 +354,10 @@ jobs:
           name: full-flash-variants
           path: full-flash-variants/*_8MB_*.bin
           if-no-files-found: error
-      - name: Upload Full 8 MB Matter release assets
+      - name: Upload Full 8 MB Matter factory images to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" full-flash-variants/*_8MB_*.bin
+        run: gh release upload "$GITHUB_REF_NAME" full-flash-variants/*_8MB_firmware-factory.bin
 
   build_esp32_firmware_light:
     runs-on: ubuntu-26.04
@@ -507,6 +505,8 @@ jobs:
   web_tools_update:
     runs-on: ubuntu-26.04
     needs: [ build_esp8266_firmware_full, build_esp8266_firmware_light, build_esp32_firmware_full, build_esp32_firmware_full_8mb, build_esp32_firmware_light ]
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v7
@@ -559,6 +559,22 @@ jobs:
       - name: Display structure of downloaded files
         run: |
           ls -R ci_artifacts;
+      - name: Upload signed OTA archive to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s failglob
+          mkdir -p signed-ota
+          cp ci_artifacts/GlowWormLuciferinFULL_ESP8266_firmware.bin.gz/firmware-ota.bin.gz signed-ota/GlowWormLuciferinFULL_ESP8266_firmware.bin.gz
+          for artifact in ci_artifacts/GlowWormLuciferinFULL_ESP32*_firmware.bin; do
+            cp "$artifact/firmware-ota.bin" "signed-ota/${artifact##*/}"
+          done
+          cp ci_artifacts/full-flash-variants/*_8MB_firmware.bin signed-ota/
+          archive="GlowWormLuciferin-${GITHUB_REF_NAME}-signed-ota.zip"
+          python -m zipfile -c "$archive" signed-ota
+          gh release upload "$GITHUB_REF_NAME" "$archive"
       - name: Save artifact to GIT
         continue-on-error: true
         env:
