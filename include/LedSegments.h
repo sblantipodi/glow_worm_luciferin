@@ -83,7 +83,7 @@ struct LedSegments {
 
 #if CONFIG_IDF_TARGET_ESP32 && defined(TARGET_GLOWWORMLUCIFERINFULL)
   /**
-   * Appends the GPIOs used by each RMII profile for web form validation.
+   * Appends the RMII GPIO lists for web form validation, leaving empty lists for unused IDs.
    * @param profiles empty array indexed by Ethernet device number, starting with Ethernet off
    */
   static void writeRmiiPins(JsonArray profiles);

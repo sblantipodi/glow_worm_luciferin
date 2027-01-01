@@ -30,8 +30,7 @@
  */
 bool NetManager::isEthernetDeviceSupported(int device) {
 #if CONFIG_IDF_TARGET_ESP32
-  constexpr int rmiiPresetCount = 9;
-  if (device >= 1 && device <= rmiiPresetCount) return true;
+  if (EthManager::isRmiiDeviceSupported(device)) return true;
 #endif
   constexpr int spiPresetCount = 2;
   return device >= spiStartIdx && device <= spiStartIdx + spiPresetCount;

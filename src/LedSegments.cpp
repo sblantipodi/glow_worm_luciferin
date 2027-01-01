@@ -159,9 +159,9 @@ void LedSegments::write(JsonDocument &settings) const {
 
 #if CONFIG_IDF_TARGET_ESP32 && defined(TARGET_GLOWWORMLUCIFERINFULL)
 void LedSegments::writeRmiiPins(JsonArray profiles) {
-  profiles.add<JsonArray>(); // Device zero disables Ethernet.
-  for (int device = 1; device < spiStartIdx && NetManager::isEthernetDeviceSupported(device); ++device) {
+  for (int device = 0; device <= lastRmiiDeviceId; ++device) {
     JsonArray pins = profiles.add<JsonArray>();
+    if (!EthManager::isRmiiDeviceSupported(device)) continue;
     for (int pin = 0; pin < SOC_GPIO_PIN_COUNT; ++pin) {
       if (usedByRmii(pin, ethernetDevices[device])) pins.add(pin);
     }
