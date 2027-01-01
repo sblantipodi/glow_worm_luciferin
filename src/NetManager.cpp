@@ -74,7 +74,10 @@ void maintainEthernetConnection() {
 }
 } // namespace
 
-/** Disables Wi-Fi, starts Ethernet with the saved IP settings and enables the watchdog. */
+/**
+ * Disables Wi-Fi, starts Ethernet with the saved IP settings and enables the watchdog.
+ * Reports the Ethernet start event over Serial so Firefly can finish provisioning.
+ */
 void NetManager::startEthernetOnly() {
   WiFi.mode(WIFI_OFF);
 
@@ -87,7 +90,11 @@ void NetManager::startEthernetOnly() {
     MAC = address;
   }
 
-  Network.onEvent([](arduino_event_id_t) { ETH.setHostname(deviceName.c_str()); }, ARDUINO_EVENT_ETH_START);
+  Network.onEvent([](arduino_event_id_t) {
+    constexpr char ethernetStarted[] = "ETH Started";
+    ETH.setHostname(deviceName.c_str());
+    Serial.println(ethernetStarted);
+  }, ARDUINO_EVENT_ETH_START);
   EthManager::connectToEthernet(ethd, mosi, miso, sclk, cs);
   IPAddress ip;
   dhcpInUse = !ip.fromString(microcontrollerIP) || ip.type() != IPv4 || static_cast<uint32_t>(ip) == 0;
